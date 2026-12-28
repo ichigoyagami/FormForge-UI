@@ -35,7 +35,7 @@ from . import maya_scene_io
 bl_info = {
     "name": "FormForge Studio - Multi-DCC Workflow",
     "author": "FormForge Studio contributors; Maya Workflow Kit by 5hyuns (ohnsk) and contributors",
-    "version": (0, 95, 0),
+    "version": (0, 95, 1),
     "blender": (5, 2, 0),
     "location": "3D Viewport > FormForge",
     "description": "Complete Maya Workflow Kit integration with isolated FormForge ZBrush tools",
@@ -44,10 +44,8 @@ bl_info = {
 
 LOG_TEXT_NAME = "FormForge Developer Log"
 ADDON_VERSION = ".".join(map(str, bl_info["version"]))
-_ORIGINAL_HELP_DRAW = bpy.types.TOPBAR_MT_help.draw
-_ORIGINAL_TOPBAR_DRAW = bpy.types.TOPBAR_MT_editor_menus.draw
-_ORIGINAL_VIEW3D_MENU_DRAW = bpy.types.VIEW3D_MT_editor_menus.draw
 _ADDON_KEYMAPS = []
+_PROFILE_KEYMAPS = []
 
 
 def _ui_profile(context) -> str:
@@ -228,66 +226,17 @@ class FORGE_OT_switch_ui_profile(bpy.types.Operator):
         if self.profile in {"MARVELOUS", "SUBSTANCE"}:
             self.report({"INFO"}, f"{self.profile.title()} interface is reserved for a later build")
             return {"CANCELLED"}
-        previous_profile = getattr(context.scene, "formforge_ui_profile", "MAYA")
-        context.scene.formforge_ui_profile = self.profile
-        warnings = []
-        warnings.extend(_set_maya_engine_enabled(self.profile == "MAYA", layout=True))
-        if self.profile == "MAYA" and warnings:
-            context.scene.formforge_ui_profile = "BLENDER"
-            _apply_profile_keymaps("BLENDER")
-            self.report({"ERROR"}, warnings[0])
-            return {"CANCELLED"}
-        if self.profile == "BLENDER":
-            _apply_profile_keymaps("BLENDER")
-            warnings.extend(_activate_keyconfig("Blender"))
-            try:
-                bpy.ops.preferences.reset_default_theme()
-            except Exception as exc:
-                warnings.append(f"theme: {exc}")
-        elif self.profile == "MAYA":
-            _apply_profile_keymaps("MAYA")
-            try:
-                bpy.ops.formforge.apply_maya_setup()
-            except Exception as exc:
-                warnings.append(f"Maya setup: {exc}")
-        elif self.profile == "ZBRUSH":
-            _apply_profile_keymaps("ZBRUSH")
-            warnings.extend(_activate_keyconfig("Blender"))
-        if self.profile == "MAYA":
-            # ZBrush modifier state is transient presentation/input state. It
-            # must never leak into Maya's native Blender keymap context.
-            if hasattr(context.scene, "formforge_zbrush_interaction_state"):
-                context.scene.formforge_zbrush_interaction_state = "BRUSH"
-        if self.profile == "ZBRUSH":
-            obj = _active_mesh(context)
-            if obj and context.mode != "SCULPT":
-                try:
-                    if context.mode != "OBJECT":
-                        bpy.ops.object.mode_set(mode="OBJECT")
-                    bpy.ops.object.mode_set(mode="SCULPT")
-                except RuntimeError:
-                    pass
-            for area in context.screen.areas if context.screen else ():
-                if area.type != "VIEW_3D":
-                    continue
-                area.spaces.active.show_region_ui = True
-        if self.profile == "BLENDER":
-            _set_view3d_panel_side(context, "RIGHT", show=False)
-        else:
-            _set_view3d_panel_side(
-                context,
-                _layout_side(context.scene, self.profile),
-                show=True,
-            )
-        log_event(
-            "INFO",
-            "UI profile changed",
-            previous=previous_profile,
-            profile=self.profile,
-            native_tools=True,
-            warnings=warnings,
-        )
-        _tag_interface_redraw(context)
+        _queue_profile(self.profile, context, explicit=True)
+        return {"FINISHED"}
+
+
+class FORGE_OT_choose_ui_profile(bpy.types.Operator):
+    bl_idname = "formforge.choose_ui_profile"
+    bl_label = "Choose FormForge Interface"
+    bl_description = "Open the Blender, Maya and ZBrush profile chooser (Ctrl+Alt+Shift+F)"
+
+    def execute(self, context):
+        bpy.ops.wm.call_menu(name="FORGE_MT_ui_profile")
         return {"FINISHED"}
 
 
@@ -446,14 +395,8 @@ class FORGE_OT_apply_maya_setup(bpy.types.Operator):
         except Exception as exc:
             warnings.append(f"theme: {exc}")
 
-        try:
-            preset = bpy.utils.preset_find("Industry_Compatible", "keyconfig")
-            if preset:
-                bpy.ops.preferences.keyconfig_activate(filepath=preset)
-            else:
-                warnings.append("Industry Compatible keymap was not found")
-        except Exception as exc:
-            warnings.append(f"keymap: {exc}")
+        # The embedded engine owns Maya's shortcuts. Never replace the user's
+        # active key configuration with the old Industry Compatible preset.
 
         for area in context.screen.areas if context.screen else []:
             if area.type != "VIEW_3D":

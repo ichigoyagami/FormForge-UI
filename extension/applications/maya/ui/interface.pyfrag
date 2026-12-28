@@ -566,6 +566,12 @@ class FORGE_MT_ui_profile(bpy.types.Menu):
                 icon="CHECKMARK" if profile == active else icon,
             )
             op.profile = profile
+        layout.separator()
+        layout.label(text=_profile_status, icon="ERROR" if _profile_error else "INFO")
+        if _profile_error:
+            layout.operator("formforge.open_dev_log", text="View Developer Log", icon="TEXT")
+        layout.label(text="Ctrl+Alt+Shift+F")
+
 
 
 class FORGE_MT_maya_menu_set(bpy.types.Menu):
@@ -764,63 +770,23 @@ def _draw_maya_context_set(layout, context):
         layout.menu("FORGE_MT_display")
 
 
-def draw_maya_menus(self, context):
-    if _ui_profile(context) == "BLENDER":
-        _ORIGINAL_VIEW3D_MENU_DRAW(self, context)
+def draw_profile_selector(self, context):
+    profile = _ui_profile(context)
+    self.layout.menu("FORGE_MT_ui_profile", text={"BLENDER": "Blender", "MAYA": "Maya", "ZBRUSH": "ZBrush"}.get(profile, "FormForge"), icon="DOWNARROW_HLT")
+
+
+def draw_zbrush_menus(self, context):
+    if _ui_profile(context) != "ZBRUSH":
         return
-    if _ui_profile(context) == "ZBRUSH":
-        self.layout.menu("VIEW3D_MT_view")
-        self.layout.menu("FORGE_MT_zbrush_brushes")
-        self.layout.menu("FORGE_MT_zbrush_subtool")
-        self.layout.menu("FORGE_MT_deform")
-        self.layout.menu("FORGE_MT_display")
-        return
-    self.layout.menu("VIEW3D_MT_view")
-    self.layout.menu("FORGE_MT_select")
-    _draw_maya_context_set(self.layout, context)
+    self.layout.menu("FORGE_MT_zbrush_brushes")
+    self.layout.menu("FORGE_MT_zbrush_subtool")
+    self.layout.menu("FORGE_MT_deform")
     self.layout.menu("FORGE_MT_display")
-    self.layout.menu("FORGE_MT_windows")
-
-
-def draw_formforge_topbar(self, context):
-    if _ui_profile(context) == "BLENDER":
-        self.layout.menu(
-            "FORGE_MT_ui_profile",
-            text="Blender",
-            icon="BLENDER",
-        )
-        _ORIGINAL_TOPBAR_DRAW(self, context)
-        return
-    layout = self.layout
-    layout.menu(
-        "FORGE_MT_ui_profile",
-        text={"BLENDER": "Blender", "MAYA": "Maya", "ZBRUSH": "ZBrush"}.get(_ui_profile(context), "FormForge"),
-        icon="DOWNARROW_HLT",
-    )
-    if _ui_profile(context) == "MAYA":
-        layout.menu(
-            "FORGE_MT_maya_menu_set",
-            text=_maya_menu_set(context).title(),
-            icon="DOWNARROW_HLT",
-        )
-    layout.menu("TOPBAR_MT_file")
-    layout.menu("TOPBAR_MT_edit")
-    if _ui_profile(context) == "ZBRUSH":
-        layout.menu("FORGE_MT_zbrush_brushes")
-        layout.menu("FORGE_MT_zbrush_subtool")
-        layout.menu("FORGE_MT_deform")
-        layout.menu("FORGE_MT_display")
-        layout.menu("FORGE_MT_windows")
-        layout.menu("TOPBAR_MT_help")
-        return
-    _draw_maya_context_set(layout, context)
-    layout.menu("FORGE_MT_display")
-    layout.menu("FORGE_MT_windows")
-    layout.menu("TOPBAR_MT_help")
 
 
 def draw_shelf(self, context):
-    if _ui_profile(context) == "BLENDER":
+    # Never show the legacy Maya shelf on top of the embedded kit.
+    if _ui_profile(context) == "BLENDER" or (_ui_profile(context) == "MAYA" and _maya_engine_ready()):
         return
     layout = self.layout
     row = layout.row(align=True)
@@ -1012,6 +978,30 @@ class FORGE_PT_quick_shelf(bpy.types.Panel):
         layout.label(text="Alt + RMB drag: Dolly", icon="VIEW_ZOOM")
         layout.label(text="V + Move axis: Point Snap", icon="SNAP_VERTEX")
         layout.label(text="B: Soft Selection   Ctrl+1: Isolate", icon="EVENT_B")
+
+
+class FORGE_PT_profiles(bpy.types.Panel):
+    bl_label = "Interface Profiles"
+    bl_idname = "FORGE_PT_profiles"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_order = -10
+
+    def draw(self, context):
+        layout = self.layout
+        row = layout.row(align=True)
+        for profile, label in (("BLENDER", "Blender"), ("MAYA", "Maya"), ("ZBRUSH", "ZBrush")):
+            op = row.operator("formforge.switch_ui_profile", text=label, depress=_ui_profile(context) == profile)
+            op.profile = profile
+        layout.label(text=_profile_status, icon="ERROR" if _profile_error else "INFO")
+        if _ui_profile(context) == "MAYA":
+            window = getattr(context, "window", None)
+            ready = bool(window and _maya_engine_ready() and maya_workflow_kit.switch.is_maya_workspace(window.workspace))
+            layout.label(text="Kit workspace loaded" if ready else "Kit workspace not loaded", icon="CHECKMARK" if ready else "ERROR")
+            layout.operator("formforge.switch_ui_profile", text="Open Maya Kit Workspace", icon="FILE_REFRESH").profile = "MAYA"
+        if _profile_error:
+            layout.operator("formforge.open_dev_log", text="View Developer Log", icon="TEXT")
 
 
 class FORGE_PT_channel_box(bpy.types.Panel):

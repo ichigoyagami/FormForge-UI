@@ -1,4 +1,4 @@
-# FormForge UI v0.95.0 (preview)
+# FormForge UI v0.95.1 (preview)
 
 FormForge UI is a Blender extension maintained by Rifat / FormForge Studio contributors. It provides switchable Maya-inspired, native Blender, and ZBrush-inspired workflows, FormForge modeling and retopology, and Maya Scene IO. This is the recovered FormForge 0.94.1 code updated to incorporate the open-source Maya Workflow Kit v0.35.1 by 5hyuns (ohnsk) and contributors.
 
@@ -10,13 +10,22 @@ Use Blender **5.2 LTS or 5.3** (the latest upstream engine's supported versions)
 
 1. Back up your Blender preferences and existing FormForge installation. If upgrading, export any existing kit settings/shelves first.
 2. In Blender, open Edit > Preferences > Get Extensions, then use the top-right menu > Install from Disk.
-3. Select `FormForge-UI-v0.95.0.zip`. The same extension ID is retained for updating.
+3. Select `FormForge-UI-v0.95.1.zip`. The same extension ID is retained for updating.
 4. Enable FormForge Studio - Multi-DCC Workflow in Preferences > Add-ons.
-5. Use the FormForge profile selector to switch between Maya, Blender and ZBrush.
+5. Restart Blender after updating the old build. Use the profile selector at the left of the 3D View header; it also remains accessible using N > FormForge > Interface Profiles, Ctrl+Alt+Shift+F, or F3 > Choose FormForge Interface.
+6. Choose Maya to load the kit workspace. If it does not open, use Open Maya Kit Workspace in Interface Profiles and check the Developer Log. Switching workspaces from a maximized viewport restores the normal screen first.
 
 Do not enable the separate standalone Maya Workflow Kit simultaneously: both use the same `allset.*` operator namespace.
 
-## What changed
+## What changed in 0.95.1
+
+- Profile selector is independent of the embedded engine, even in a maximized viewport. A fully hidden header can be bypassed with Ctrl+Alt+Shift+F.
+- Deferred activation opens the actual upstream Maya workspace, checks the active workspace and reports failures without silently switching profile.
+- Removed legacy FormForge Maya header/topbar replacements while the kit is active. The upstream menus, shelves, docking controls and shortcuts are allowed to draw and run independently.
+- Blender and ZBrush disable the Maya engine. FormForge custom modeling tools remain in the FormForge sidebar, and ZBrush menus/brushes remain available in ZBrush. Marvelous Designer and Substance Painter are still reserved options.
+- Startup no longer resets a user theme, renames workspaces, or saves preferences automatically.
+
+## Earlier 0.95.0 integration
 
 - Replaced the v0.7.0 embedded engine with official v0.35.1, dated 27 December 2026 and pinned to commit `53b10085e6a4befc648c0d79d4dd69c39204a27b`.
 - Kept recovered FormForge modeling tools, ZBrush sculpting, Maya Scene IO and the shared extension ID.
@@ -29,7 +38,7 @@ For upstream changes see [the v0.35.1 release](https://github.com/5hyuns/maya-wo
 
 ## Verification status
 
-Preview build. Python source and source-fragment compilation, manifest checks, ZIP integrity, official upstream SHA-256, and source preservation checks pass. Import also succeeded on the locally available Blender 4.3.2, but that version is unsupported; full Maya mode failed on an API missing there. Blender 5.2/5.3 GUI and interactive retopology have not been run in this environment. Test a fresh profile and a copied scene before production use.
+Preview build. Blender 5.3.0 Linux background runtime passed extension-core registration, multiple Maya-engine enable/disable cycles, persistence of the viewport selector and profile panel, and clean disable. The actual bundled General Maya workspace was appended and marked successfully in a separate background test. Blender 5.3 requires the graphical event loop to activate the appended workspace; interactive UI switching, full-screen behavior and retopology have not been tested in a GUI here. Test a copied scene before production use. ZIP, compilation, manifest and preserved-source checks also pass.
 
 Native Maya ASCII import/export uses the existing scene I/O implementation; Maya Binary conversion requires local Maya/mayapy. Neither conversion nor interactive sculpting has been newly runtime-tested.
 

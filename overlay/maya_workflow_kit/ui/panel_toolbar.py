@@ -650,10 +650,6 @@ def _header(self, context):
         return own_draw.original("VIEW3D_HT_header", _header)(self, context)
     layout = self.layout
     row = layout.row(align=True)
-    scene = getattr(context, "scene", None)
-    profile = getattr(scene, "formforge_ui_profile", "MAYA")
-    row.menu("FORGE_MT_ui_profile", text={"MAYA": "Maya", "BLENDER": "Blender", "ZBRUSH": "ZBrush"}.get(profile, "FormForge"))
-    row.separator()
     for label, idname in panel_menus.BAR:
         row.menu(idname, text=label)
     return None

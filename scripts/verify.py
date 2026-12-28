@@ -11,7 +11,7 @@ def verify(archive, upstream=None, baseline=None):
         names=set(z.namelist())
         manifest=tomllib.loads(z.read("blender_manifest.toml").decode())
         assert manifest["id"]=="formforge_maya_ui"
-        assert manifest["version"]=="0.95.0"
+        assert manifest["version"]=="0.95.1"
         assert manifest["blender_version_min"]=="5.2.0"
         assert manifest["blender_version_max"]=="5.4.0"
         assert tomllib.loads(z.read("maya_workflow_kit/blender_manifest.toml").decode())["version"]=="0.35.1"
@@ -28,18 +28,24 @@ def verify(archive, upstream=None, baseline=None):
         assert "bpy.ops.formforge.quad_draw('INVOKE_DEFAULT')" in quad
         assert '("v3d", "allset.quad_draw_start", {})' in z.read("maya_workflow_kit/ui/menu_map.py").decode()
         assert "FORGE_MT_ui_profile" in z.read("maya_workflow_kit/switch.py").decode()
+        lifecycle=z.read("core/lifecycle.pyfrag").decode()
+        assert "VIEW3D_HT_header.prepend(draw_profile_selector)" in lifecycle
+        assert "VIEW3D_MT_editor_menus.draw =" not in lifecycle
+        assert '_set_maya_engine_enabled(profile == "MAYA", layout=True)' in lifecycle
+        assert "_queue_profile()" in lifecycle
         if upstream:
             with zipfile.ZipFile(upstream) as official:
                 upstream_names={n for n in official.namelist() if not n.endswith('/')}
                 assert all("maya_workflow_kit/"+n in names for n in upstream_names)
                 changed=[n for n in upstream_names if official.read(n)!=z.read("maya_workflow_kit/"+n)]
                 print("Upstream files kept:",len(upstream_names),"overlaid:",len(changed))
-                assert len(changed)==18
+                assert len(changed)==19
         if baseline:
             with zipfile.ZipFile(baseline) as old:
                 preserved=[n for n in old.namelist() if not n.endswith('/') and n.startswith(("applications/","maya_scene_io/"))]
-                assert all(old.read(n)==z.read(n) for n in preserved)
-                print("Recovered application and scene IO files unchanged:",len(preserved))
+                changed_formforge=[n for n in preserved if old.read(n)!=z.read(n)]
+                assert changed_formforge == ["applications/maya/ui/interface.pyfrag"], changed_formforge
+                print("Recovered application and scene IO files unchanged:",len(preserved)-len(changed_formforge))
         print("Python files/fragments compiled:",count)
         print("Static verification passed:",archive)
 

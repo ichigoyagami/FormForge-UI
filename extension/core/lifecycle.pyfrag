@@ -41,74 +41,160 @@ def _brand_native_windows():
     return 2.0
 
 
+# One deferred controller for all entry points (viewport, F3, upstream switch,
+# startup and file load). Never change workspace or activate keymaps during
+# Blender's restricted extension registration / UI draw context.
+_profile_request = None
+_profile_status = "Waiting for Blender window"
+_profile_error = ""
+_profile_stage = "idle"
+_profile_attempts = 0
+
+
+def _maya_engine_ready():
+    engine = maya_workflow_kit.switch
+    return engine.is_on() and engine._registered[0]
+
+
+def _queue_profile(profile=None, context=None, explicit=False):
+    global _profile_request, _profile_status, _profile_error, _profile_stage, _profile_attempts
+    window = getattr(context, "window", None) if context else None
+    _profile_request = (profile, window.as_pointer() if window else None, explicit)
+    _profile_status = "Switching interface" if explicit else "Loading interface"
+    _profile_error = ""
+    _profile_stage = "prepare"
+    _profile_attempts = 0
+    if not bpy.app.timers.is_registered(_sync_profile_engine):
+        bpy.app.timers.register(_sync_profile_engine, first_interval=0.1)
+
+
 @bpy.app.handlers.persistent
 def _load_handler(_unused):
-    if not bpy.app.timers.is_registered(_sync_profile_engine):
-        bpy.app.timers.register(_sync_profile_engine, first_interval=0.0)
+    if not bpy.app.background:
+        _queue_profile()
     log_event("INFO", "Scene loaded", filepath=bpy.data.filepath or "Unsaved")
 
 
-def _sync_profile_engine():
-    profile = _ui_profile(bpy.context)
-    _apply_profile_keymaps(profile)
-    warnings = _set_maya_engine_enabled(profile == "MAYA")
-    if profile == "MAYA" and warnings:
-        scene = getattr(bpy.context, "scene", None)
-        if scene is not None:
-            scene.formforge_ui_profile = "BLENDER"
-        _apply_profile_keymaps("BLENDER")
-        log_event("WARNING", "Maya engine unavailable; using Blender profile", warnings=warnings)
+def _profile_window(pointer):
+    wm = getattr(bpy.context, "window_manager", None)
+    windows = list(wm.windows) if wm else []
+    # Ignore a floating Preferences/file browser window; a maximized viewport
+    # is a valid main window and is restored before changing workspaces.
+    windows = [w for w in windows if w.screen and not w.screen.is_temporary]
+    return next((w for w in windows if w.as_pointer() == pointer), windows[0] if windows else None)
 
 
-def _apply_formforge_startup():
-    """Apply the visible FormForge defaults once Blender has a window."""
-    try:
-        _sync_profile_engine()
-        profile = _ui_profile(bpy.context)
-        if profile == "BLENDER":
-            _activate_keyconfig("Blender")
-            try:
-                bpy.ops.preferences.reset_default_theme()
-            except Exception:
-                pass
-            bpy.ops.wm.save_userpref()
-            log_event("INFO", "Blender profile startup applied")
-            return None
-        elif profile == "ZBRUSH":
-            _activate_keyconfig("Blender")
-        else:
-            bpy.ops.formforge.apply_maya_setup()
-        rename = {
-            "Layout": "General",
-            "Modeling": "Polygon",
-            "Sculpting": "Sculpt",
-            "UV Editing": "UV",
-            "Shading": "Lookdev",
-            "Animation": "Animate",
-            "Rendering": "Render",
-            "Compositing": "Composite",
-            "Geometry Nodes": "Procedural",
-            "Scripting": "Developer",
-        }
-        for old_name, new_name in rename.items():
-            workspace = bpy.data.workspaces.get(old_name)
-            if workspace and not bpy.data.workspaces.get(new_name):
-                workspace.name = new_name
-        for screen in bpy.data.screens:
-            for area in screen.areas:
-                if area.type == "VIEW_3D":
-                    area.spaces.active.show_region_ui = True
-        # Persist the enabled extension, keymap and FormForge interface settings
-        # so users do not have to activate the UI again on the next launch.
-        bpy.ops.wm.save_userpref()
-        log_event("INFO", "FormForge startup workspace applied")
-    except Exception as exc:
-        log_event("ERROR", "FormForge startup failed", error=str(exc))
+def _needs_layout(window, profile):
+    maya_workspace = maya_workflow_kit.switch.is_maya_workspace(window.workspace)
+    return maya_workspace != (profile == "MAYA")
+
+
+def _finish_profile(window, profile, warnings=()):
+    global _profile_request, _profile_status, _profile_error, _profile_stage
+    _profile_request = None
+    _profile_stage = "idle"
+    _profile_error = "; ".join(warnings)
+    _profile_status = "Check interface" if warnings else {
+        "MAYA": "Maya Workflow Kit 0.35.1 active",
+        "BLENDER": "Blender profile active",
+        "ZBRUSH": "ZBrush profile active",
+    }[profile]
+    log_event("WARNING" if warnings else "INFO", "Interface profile", profile=profile,
+              workspace=window.workspace.name if window and window.workspace else "", warnings=list(warnings))
+    if window:
+        for area in window.screen.areas:
+            area.tag_redraw()
     return None
+
+
+def _sync_profile_engine():
+    global _profile_stage, _profile_attempts
+    if _profile_request is None:
+        return None
+    requested, pointer, explicit = _profile_request
+    window = _profile_window(pointer)
+    if window is None:
+        _profile_attempts += 1
+        if _profile_attempts < 40:
+            return 0.25
+        return _finish_profile(None, requested or "MAYA", ["No main window; choose a profile again"])
+    profile = requested or getattr(window.scene, "formforge_ui_profile", "MAYA")
+    engine = maya_workflow_kit.switch
+    try:
+        with bpy.context.temp_override(window=window):
+            context = bpy.context
+            if _profile_stage == "prepare":
+                # Escape maximized/full-screen areas only if the workspace must
+                # actually change; otherwise keep the user's viewport intact.
+                screen = window.screen
+                if _needs_layout(window, profile) and (screen.show_fullscreen or screen.name.endswith("-nonnormal")):
+                    area = next((a for a in screen.areas if a.type == "VIEW_3D"), None)
+                    if area is None:
+                        area = next(iter(screen.areas), None)
+                    if area is not None:
+                        with context.temp_override(area=area):
+                            if bpy.ops.screen.back_to_previous.poll():
+                                _profile_attempts += 1
+                                if _profile_attempts > 4:
+                                    return _finish_profile(window, profile, ["Exit maximized view and choose the interface again"])
+                                bpy.ops.screen.back_to_previous()
+                                return 0.25
+                    return _finish_profile(window, profile, ["Exit maximized view and choose the interface again"])
+                context.scene.formforge_ui_profile = profile
+                _apply_profile_keymaps(profile)
+                # Do not call legacy Maya setup (it used to overwrite the kit
+                # keymap and mutate the user's theme/workspaces).
+                warnings = _set_maya_engine_enabled(profile == "MAYA", layout=True)
+                if warnings:
+                    return _finish_profile(window, profile, warnings)
+                # An older saved file can contain a Maya workspace even when
+                # the engine was already off, in which case set_mode is a no-op.
+                if profile != "MAYA" and _needs_layout(window, profile):
+                    engine.leave_layout(window)
+                if explicit and profile in {"BLENDER", "ZBRUSH"}:
+                    warnings = _activate_keyconfig("Blender")
+                    if warnings:
+                        log_event("WARNING", "Blender keymap selection", warnings=warnings)
+                _profile_stage = "verify"
+                _profile_attempts = 0
+                return 0.3
+            # Blender applies workspace changes on its next UI event loop.
+            # Check the real workspace and engine state instead of assuming
+            # that a successful operator call means the layout was installed.
+            if _needs_layout(window, profile):
+                _profile_attempts += 1
+                if _profile_attempts < 12:
+                    return 0.25
+                return _finish_profile(window, profile, ["Workspace did not open; select the profile again to retry"])
+            if profile == "MAYA" and not _maya_engine_ready():
+                return _finish_profile(window, profile, ["Maya Workflow Kit is not running"])
+            if profile != "MAYA" and _maya_engine_ready():
+                return _finish_profile(window, profile, ["Maya Workflow Kit is still running; retry the profile switch"])
+            # The kit owns Maya workspace layout. Retain FormForge's custom
+            # tools through its sidebar, without forcing a theme or shelf.
+            if profile == "MAYA":
+                if hasattr(context.scene, "formforge_zbrush_interaction_state"):
+                    context.scene.formforge_zbrush_interaction_state = "BRUSH"
+            elif profile == "ZBRUSH":
+                if explicit:
+                    obj = _active_mesh(context)
+                    if obj and context.mode != "SCULPT":
+                        try:
+                            if context.mode != "OBJECT":
+                                bpy.ops.object.mode_set(mode="OBJECT")
+                            bpy.ops.object.mode_set(mode="SCULPT")
+                        except RuntimeError as exc:
+                            log_event("WARNING", "Could not enter sculpt mode", error=str(exc))
+                _set_view3d_panel_side(context, _layout_side(context.scene, profile), show=True)
+            return _finish_profile(window, profile)
+    except Exception as exc:
+        traceback.print_exc()
+        return _finish_profile(window, profile, [str(exc)])
 
 
 CLASSES = (
     FORGE_OT_switch_ui_profile,
+    FORGE_OT_choose_ui_profile,
     FORGE_OT_set_maya_menu_set,
     FORGE_OT_set_panel_side,
     FORGE_OT_toggle_panels,
@@ -195,6 +281,7 @@ CLASSES = (
     FORGE_MT_animation,
     FORGE_MT_fx,
     FORGE_MT_rendering,
+    FORGE_PT_profiles,
     FORGE_PT_channel_box,
     FORGE_PT_modeling,
     FORGE_PT_camera_image_planes,
@@ -204,7 +291,7 @@ CLASSES = (
 
 def register():
     if not (5, 2, 0) <= bpy.app.version < (5, 4, 0):
-        raise RuntimeError("FormForge UI 0.95.0 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
+        raise RuntimeError("FormForge UI 0.95.1 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
     # Register the embedded Maya engine first. Its AddonPreferences class is
     # the single preferences owner for the combined FormForge extension.
     maya_workflow_kit.register()
@@ -362,19 +449,20 @@ def register():
         items=(("YZ", "YZ", "Slice perpendicular to X"), ("ZX", "ZX", "Slice perpendicular to Y"), ("XY", "XY", "Slice perpendicular to Z")),
         default="YZ",
     )
-    bpy.types.VIEW3D_MT_editor_menus.draw = draw_maya_menus
-    bpy.types.TOPBAR_MT_editor_menus.draw = draw_formforge_topbar
-    # The Maya-style shelf belongs in Blender's dedicated Tool Header.  The
-    # previous main-header registration followed a separator spacer, which
-    # pushed the entire shelf off-screen on ordinary viewport widths.
-    # Prepend so the Maya shelf receives a stable allocation before Blender's
-    # contextual tool settings. Appending left it squeezed into the final few
-    # pixels at the top-left/top-right depending on workspace width.
+    # Keep Blender's own draw callback intact so the embedded kit can swap
+    # only that callback, and so the chooser survives all three profiles.
+    bpy.types.VIEW3D_HT_header.prepend(draw_profile_selector)
     bpy.types.VIEW3D_HT_tool_header.prepend(draw_shelf)
+    bpy.types.VIEW3D_MT_editor_menus.append(draw_zbrush_menus)
     bpy.types.TEXT_HT_header.append(draw_text_header)
-    bpy.types.TOPBAR_MT_help.draw = draw_formforge_help
+    bpy.types.TOPBAR_MT_help.append(draw_formforge_help)
     keyconfig = bpy.context.window_manager.keyconfigs.addon
     if keyconfig:
+        # Independent of profile-specific shortcut layers.
+        profile_map = keyconfig.keymaps.new(name="Window", space_type="EMPTY", region_type="WINDOW")
+        item = profile_map.keymap_items.new("formforge.choose_ui_profile", "F", "PRESS",
+                                              ctrl=True, alt=True, shift=True)
+        _PROFILE_KEYMAPS.append((profile_map, item))
         keymap = keyconfig.keymaps.new(name="3D View", space_type="VIEW_3D")
         for key, mode in (
             ("F8", "OBJECT"),
@@ -502,12 +590,9 @@ def register():
         bpy.app.handlers.load_post.append(_load_handler)
     if not bpy.app.background and not bpy.app.timers.is_registered(_brand_native_windows):
         bpy.app.timers.register(_brand_native_windows, first_interval=0.5, persistent=True)
-    if not bpy.app.background and not bpy.app.timers.is_registered(_apply_formforge_startup):
-        bpy.app.timers.register(_apply_formforge_startup, first_interval=0.8)
-    # FormForge starts in Maya profile. Enable the complete imported engine
-    # only after its operators and FormForge's scene profile are registered.
-    _set_formforge_keymaps_enabled(False)
-    _sync_profile_engine()
+    _apply_profile_keymaps("BLENDER")
+    if not bpy.app.background:
+        _queue_profile()
     log_event(
         "INFO",
         "FormForge add-on registered",
@@ -517,6 +602,8 @@ def register():
 
 
 def unregister():
+    global _profile_request
+    _profile_request = None
     if bpy.app.timers.is_registered(_sync_profile_engine):
         bpy.app.timers.unregister(_sync_profile_engine)
     # Remove the imported Maya keymaps, menus, handlers and operators before
@@ -555,19 +642,21 @@ def unregister():
     ):
         if hasattr(bpy.types.Scene, property_name):
             delattr(bpy.types.Scene, property_name)
-    if bpy.app.timers.is_registered(_apply_formforge_startup):
-        bpy.app.timers.unregister(_apply_formforge_startup)
     if bpy.app.timers.is_registered(_brand_native_windows):
         bpy.app.timers.unregister(_brand_native_windows)
     if _load_handler in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_load_handler)
-    bpy.types.TOPBAR_MT_help.draw = _ORIGINAL_HELP_DRAW
-    bpy.types.TOPBAR_MT_editor_menus.draw = _ORIGINAL_TOPBAR_DRAW
-    bpy.types.VIEW3D_MT_editor_menus.draw = _ORIGINAL_VIEW3D_MENU_DRAW
-    for keymap, item in _ADDON_KEYMAPS:
-        keymap.keymap_items.remove(item)
+    for keymap, item in _ADDON_KEYMAPS + _PROFILE_KEYMAPS:
+        try:
+            keymap.keymap_items.remove(item)
+        except (ReferenceError, RuntimeError):
+            pass
     _ADDON_KEYMAPS.clear()
+    _PROFILE_KEYMAPS.clear()
     for owner, callback in (
+        (bpy.types.VIEW3D_HT_header, draw_profile_selector),
+        (bpy.types.VIEW3D_MT_editor_menus, draw_zbrush_menus),
+        (bpy.types.TOPBAR_MT_help, draw_formforge_help),
         (bpy.types.TEXT_HT_header, draw_text_header),
         (bpy.types.VIEW3D_HT_tool_header, draw_shelf),
     ):
