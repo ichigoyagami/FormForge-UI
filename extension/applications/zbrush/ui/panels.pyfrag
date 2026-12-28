@@ -1,0 +1,195 @@
+class FORGE_PT_sculpt(bpy.types.Panel):
+    bl_label = "FormForge Sculpt"
+    bl_idname = "FORGE_PT_sculpt"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_order = 0
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context.scene, "formforge_ui_profile", "MAYA") == "ZBRUSH"
+
+    def draw(self, context):
+        layout = self.layout
+        obj = _active_mesh(context)
+        if context.mode not in {"SCULPT", "PAINT_VERTEX"}:
+            row = layout.row(align=True)
+            row.operator("formforge.sculpt_enter", text="Sculpt Selected", icon="SCULPTMODE_HLT")
+            op = row.operator("formforge.sculpt_enter", text="New Sphere", icon="MESH_ICOSPHERE")
+            op.create_sphere = True
+            return
+
+        header = layout.box()
+        header.label(text=f"SubTool: {obj.name}", icon="SCULPTMODE_HLT")
+        header.label(text=f"Polygons: {len(obj.data.polygons):,}")
+        modes = header.row(align=True)
+        sculpt_op = modes.operator(
+            "formforge.zbrush_paint_mode",
+            text="Sculpt",
+            icon="SCULPTMODE_HLT",
+            depress=context.mode == "SCULPT",
+        )
+        sculpt_op.mode = "SCULPT"
+        paint_op = modes.operator(
+            "formforge.zbrush_paint_mode",
+            text="Paint",
+            icon="TPAINT_HLT",
+            depress=context.mode == "PAINT_VERTEX",
+        )
+        paint_op.mode = "PAINT"
+
+        if context.mode == "PAINT_VERTEX":
+            paint = layout.box()
+            paint.label(text="UV-free PolyPaint", icon="VPAINT_HLT")
+            paint.label(text="Color Attribute: formforge_polypaint")
+            paint.label(text="Domain: Point  |  Current-level dense proxy")
+            paint.separator()
+            paint.prop(context.scene, "formforge_paint_resolution", text="Bake Resolution")
+            paint.operator(
+                "formforge.zbrush_polypaint_bake",
+                text="Bake PolyPaint to UV Texture",
+                icon="IMAGE_DATA",
+            )
+            if not obj.data.uv_layers:
+                paint.label(text="UVs are needed only for baking/export", icon="INFO")
+            return
+
+        brushes = layout.box()
+        brushes.label(text="Brush Palette", icon="BRUSH_DATA")
+        grid = brushes.grid_flow(columns=2, even_columns=True, align=True)
+        for identifier, label, _description in BRUSH_TOOLS:
+            op = grid.operator("formforge.sculpt_brush", text=label)
+            op.tool = identifier
+
+        symmetry = layout.box()
+        symmetry.label(text="Symmetry", icon="MOD_MIRROR")
+        # Sculpt mirror axes belong to the Mesh datablock, not Sculpt
+        # tool-settings.  Binding the UI to tool-settings made the buttons
+        # appear to change without affecting the active SubTool.
+        mesh = obj.data
+        row = symmetry.row(align=True)
+        row.prop(mesh, "use_mirror_x", text="X", toggle=True)
+        row.prop(mesh, "use_mirror_y", text="Y", toggle=True)
+        row.prop(mesh, "use_mirror_z", text="Z", toggle=True)
+        sculpt = _sculpt_settings(context)
+        if hasattr(sculpt, "radial_symmetry"):
+            symmetry.prop(sculpt, "radial_symmetry", text="Radial XYZ")
+
+        masks = layout.box()
+        masks.label(text="Mask", icon="MOD_MASK")
+        masks.label(text="Ctrl: Mask | Ctrl+Alt: Reverse | Ctrl+Shift: Select/Hide")
+        state = getattr(context.scene, "formforge_zbrush_interaction_state", "BRUSH")
+        masks.label(text=f"Active: {state.replace('_', ' ').title()}")
+        row = masks.row(align=True)
+        op = row.operator("formforge.zbrush_interaction_mode", text="Mask Mode", icon="MOD_MASK")
+        op.mode = "MASK"
+        op = row.operator("formforge.zbrush_interaction_mode", text="Select / Hide", icon="HIDE_ON")
+        op.mode = "SELECT_HIDE"
+        row = masks.row(align=True)
+        for action, label in (("INVERT", "Invert"), ("CLEAR", "Clear"), ("FILL", "Fill")):
+            op = row.operator("formforge.sculpt_mask", text=label)
+            op.action = action
+
+        visibility = layout.box()
+        visibility.label(text="Visibility", icon="HIDE_OFF")
+        visibility.label(text="Ctrl+H Hide  |  Ctrl+Shift+H Reveal")
+        row = visibility.row(align=True)
+        for label, action in (
+            ("Hide Active", "HIDE_ACTIVE"),
+            ("Isolate", "SHOW_ACTIVE"),
+        ):
+            op = row.operator("formforge.zbrush_visibility", text=label)
+            op.action = action
+        row = visibility.row(align=True)
+        for label, action in (
+            ("Invert", "INVERT"),
+            ("Show All", "SHOW_ALL"),
+        ):
+            op = row.operator("formforge.zbrush_visibility", text=label)
+            op.action = action
+        row = masks.row(align=True)
+        for action, label in (("SMOOTH", "Soften"), ("SHARPEN", "Sharpen"),
+                              ("GROW", "Grow"), ("SHRINK", "Shrink")):
+            op = row.operator("formforge.sculpt_mask", text=label)
+            op.action = action
+
+        faces = layout.box()
+        faces.label(text="Face Sets / Polygroups", icon="FACESEL")
+        grid = faces.grid_flow(columns=2, align=True)
+        for action, label in (("MASKED", "From Mask"), ("VISIBLE", "From Visible"),
+                              ("LOOSE", "From Loose Parts"), ("MATERIALS", "From Materials"),
+                              ("SHOW_ALL", "Show All")):
+            op = grid.operator("formforge.sculpt_face_set", text=label)
+            op.action = action
+
+        geometry = layout.box()
+        geometry.label(text="Geometry", icon="MESH_DATA")
+        geometry.operator("formforge.sculpt_dyntopo", text="Toggle Dynamic Topology")
+        geometry.prop(context.scene, "formforge_sculpt_voxel_size", text="Voxel Size")
+        geometry.operator("formforge.sculpt_voxel_remesh", text="Voxel Remesh")
+
+        multires = layout.box()
+        multires.label(text="Multiresolution", icon="MOD_MULTIRES")
+        row = multires.row(align=True)
+        for action, label in (("ADD", "Add"), ("SUBDIVIDE", "Subdivide"),
+                              ("LEVEL_DOWN", "Down"), ("LEVEL_UP", "Up")):
+            op = row.operator("formforge.sculpt_multires", text=label)
+            op.action = action
+        op = multires.operator("formforge.sculpt_multires", text="Delete Higher Levels")
+        op.action = "DELETE_HIGHER"
+        multires.separator()
+        multires.label(text="Subdivision Transfer", icon="FILE_REFRESH")
+        if obj and _multires_modifier(obj):
+            modifier = _multires_modifier(obj)
+            multires.label(
+                text=f"Current Level: {modifier.sculpt_levels} / {modifier.total_levels}",
+                icon="MOD_MULTIRES",
+            )
+        elif obj:
+            multires.label(
+                text="Base mesh only: level 0 transfer is available",
+                icon="MESH_DATA",
+            )
+        else:
+            multires.label(text="Select a mesh to export or reimport", icon="INFO")
+        row = multires.row(align=True)
+        row.enabled = obj is not None
+        row.operator("formforge.multires_roundtrip_export", text="Export Level", icon="EXPORT")
+        row.operator("formforge.multires_roundtrip_import", text="Reimport Level", icon="IMPORT")
+        if obj and obj.get("formforge_roundtrip_path"):
+            multires.label(text=f"Transfer: {os.path.basename(obj['formforge_roundtrip_path'])}")
+        multires.label(text="Vertex IDs drive reimport; UV changes are ignored.", icon="INFO")
+        multires.label(text="Lower-level changes recompose retained higher detail.", icon="MOD_MULTIRES")
+
+
+class FORGE_PT_subtools(bpy.types.Panel):
+    bl_label = "Sculpt SubTools"
+    bl_idname = "FORGE_PT_subtools"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_order = -1
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context.scene, "formforge_ui_profile", "MAYA") == "ZBRUSH"
+
+    def draw(self, context):
+        layout = self.layout
+        meshes = [obj for obj in context.scene.objects if obj.type == "MESH"]
+        for obj in meshes:
+            row = layout.row(align=True)
+            op = row.operator(
+                "formforge.subtool_select",
+                text=obj.name,
+                icon="RADIOBUT_ON" if obj == context.active_object else "MESH_DATA",
+                depress=obj == context.active_object,
+            )
+            op.object_name = obj.name
+            row.prop(obj, "hide_viewport", text="", icon="HIDE_OFF")
+        row = layout.row(align=True)
+        for action, label in (("DUPLICATE", "Duplicate"), ("SOLO", "Solo"),
+                              ("SHOW_ALL", "Show All"), ("DELETE", "Delete")):
+            op = row.operator("formforge.subtool_action", text=label)
+            op.action = action

@@ -1,0 +1,1315 @@
+class FORGE_MT_create(bpy.types.Menu):
+    bl_label = "Create"
+    bl_idname = "FORGE_MT_create"
+
+    def draw(self, _context):
+        layout = self.layout
+        for key, label, icon in (
+            ("CUBE", "Polygon Cube", "MESH_CUBE"),
+            ("SPHERE", "Polygon Sphere", "MESH_UVSPHERE"),
+            ("CYLINDER", "Polygon Cylinder", "MESH_CYLINDER"),
+            ("PLANE", "Polygon Plane", "MESH_PLANE"),
+            ("TORUS", "Polygon Torus", "MESH_TORUS"),
+            ("CONE", "Polygon Cone", "MESH_CONE"),
+        ):
+            op = layout.operator("formforge.add_primitive", text=label, icon=icon)
+            op.primitive = key
+        layout.separator()
+        layout.operator("object.camera_add", text="Camera", icon="CAMERA_DATA")
+        layout.operator("formforge.camera_image_plane", text="Camera Image Plane…", icon="IMAGE_DATA")
+        layout.menu("VIEW3D_MT_light_add", text="Lights", icon="LIGHT")
+
+
+class FORGE_MT_modify(bpy.types.Menu):
+    bl_label = "Modify"
+    bl_idname = "FORGE_MT_modify"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("formforge.freeze_transforms", icon="CHECKMARK")
+        layout.operator("formforge.center_pivot", icon="PIVOT_BOUNDBOX")
+        layout.operator("formforge.delete_history", icon="TRASH")
+        layout.separator()
+        layout.operator("object.location_clear", text="Reset Transforms")
+        layout.operator("object.visual_transform_apply", text="Bake Pivot")
+
+
+class FORGE_MT_select(bpy.types.Menu):
+    bl_label = "Select"
+    bl_idname = "FORGE_MT_select"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("object.select_all", text="All").action = "SELECT"
+        layout.operator("object.select_all", text="Deselect All").action = "DESELECT"
+        layout.operator("object.select_all", text="Invert Selection").action = "INVERT"
+        layout.separator()
+        layout.operator("object.select_hierarchy", text="Select Hierarchy").direction = "CHILD"
+
+
+class FORGE_MT_display(bpy.types.Menu):
+    bl_label = "Display"
+    bl_idname = "FORGE_MT_display"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("view3d.view_axis", text="Front").type = "FRONT"
+        layout.operator("view3d.view_axis", text="Side").type = "RIGHT"
+        layout.operator("view3d.view_axis", text="Top").type = "TOP"
+        layout.operator("formforge.view_active_camera", text="Look Through Camera", icon="CAMERA_DATA")
+        layout.separator()
+        layout.operator("formforge.xray_toggle", text="X-Ray")
+        layout.operator("object.hide_view_set", text="Hide Selected")
+        layout.operator("object.hide_view_clear", text="Show All")
+
+
+class FORGE_MT_mesh(bpy.types.Menu):
+    bl_label = "Mesh"
+    bl_idname = "FORGE_MT_mesh"
+
+    def draw(self, context):
+        layout = self.layout
+        if context.mode == "OBJECT":
+            layout.label(text="Combine", icon="AUTOMERGE_ON")
+            layout.operator("object.join", text="Combine", icon="AUTOMERGE_ON")
+            layout.operator("formforge.mesh_separate", text="Separate", icon="UNLINKED")
+            layout.operator("object.modifier_add", text="Booleans").type = "BOOLEAN"
+            layout.separator()
+            layout.label(text="Remesh")
+            layout.operator("object.modifier_add", text="Reduce").type = "DECIMATE"
+            layout.operator("object.modifier_add", text="Remesh").type = "REMESH"
+            layout.operator("formforge.smooth_preview", icon="MOD_SUBSURF")
+            layout.separator()
+            layout.label(text="Mirror")
+            layout.operator("formforge.maya_mirror", text="Mirror…")
+            layout.operator("formforge.quad_draw", text="Retopologize / Quad Draw")
+        else:
+            layout.label(text="Combine")
+            layout.operator("formforge.bridge_options", text="Bridge Options…")
+            layout.operator("formforge.mesh_separate", text="Separate", icon="UNLINKED")
+            layout.separator()
+            layout.label(text="Remesh")
+            layout.operator("mesh.fill_holes", text="Fill Hole")
+            layout.operator("mesh.subdivide", text="Add Divisions / Subdivide")
+            layout.operator("mesh.vertices_smooth", text="Smooth")
+            layout.operator("mesh.quads_convert_to_tris", text="Triangulate")
+            layout.operator("mesh.tris_convert_to_quads", text="Quadrangulate")
+
+
+class FORGE_MT_edit_mesh(bpy.types.Menu):
+    bl_label = "Edit Mesh"
+    bl_idname = "FORGE_MT_edit_mesh"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Components", icon="EDITMODE_HLT")
+        layout.operator("mesh.subdivide", text="Add Divisions")
+        layout.operator("formforge.extrude_interactive", text="Extrude")
+        layout.operator("formforge.extrude_options", text="Extrude Options…")
+        layout.operator("formforge.bevel_interactive", text="Bevel")
+        layout.operator("formforge.bevel_options", text="Bevel Options…")
+        layout.operator("formforge.circularize_components", text="Circularize")
+        layout.operator("formforge.bridge_options", text="Bridge")
+        layout.operator("formforge.inset_options", text="Inset Options…")
+        layout.operator("mesh.vert_connect_path", text="Connect")
+        layout.operator("mesh.split", text="Detach")
+        layout.operator("mesh.duplicate_move", text="Duplicate")
+        layout.operator("mesh.poke", text="Poke")
+        layout.separator()
+        layout.label(text="Vertex")
+        layout.operator("mesh.vertices_smooth", text="Average Vertices")
+        merge = layout.operator("mesh.merge", text="Merge to Center")
+        merge.type = "CENTER"
+        layout.operator("mesh.remove_doubles", text="Merge by Distance")
+        layout.separator()
+        layout.label(text="Edge")
+        layout.operator("transform.edge_slide", text="Slide Edge")
+        layout.operator("mesh.edge_rotate", text="Flip / Spin Triangle Edge")
+        layout.operator("mesh.dissolve_mode", text="Delete Edge/Vertex")
+        layout.separator()
+        layout.label(text="Face")
+        layout.operator("mesh.extrude_region_move", text="Extract / Extrude Region")
+        layout.separator()
+        layout.label(text="Curve")
+        layout.operator("formforge.edges_to_curve", text="Curve from Selected Edges")
+        layout.operator("formforge.sweep_face_curve", text="Sweep Face Along Curve…")
+        layout.separator()
+        layout.label(text="Topology")
+        layout.operator("mesh.loopcut_slide", text="Insert Edge Loop")
+        layout.operator("formforge.multi_cut", text="Multi-Cut / Knife")
+        layout.separator()
+        layout.operator("formforge.select_topology_path", text="Select Edge Ring").path = "EDGE_RING"
+        layout.operator("formforge.select_topology_path", text="Select Edge Loop").path = "EDGE_LOOP"
+        layout.operator("formforge.select_topology_path", text="Select Face Loop / Ring Strip").path = "FACE_LOOP"
+        layout.operator("formforge.merge_vertices", text="Merge Vertices…")
+
+
+class FORGE_MT_deform(bpy.types.Menu):
+    bl_label = "Deform"
+    bl_idname = "FORGE_MT_deform"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Create")
+        for modifier, label in (
+            ("LATTICE", "Lattice"),
+            ("CURVE", "Curve Warp"),
+            ("SIMPLE_DEFORM", "Bend / Twist / Taper"),
+            ("CAST", "Spherify / Cast"),
+            ("SHRINKWRAP", "ShrinkWrap"),
+            ("MESH_DEFORM", "Mesh Deform / Wrap"),
+            ("SURFACE_DEFORM", "Surface Deform"),
+            ("SMOOTH", "Smooth"),
+            ("CORRECTIVE_SMOOTH", "Corrective Smooth"),
+            ("LAPLACIANSMOOTH", "Laplacian Smooth"),
+            ("DISPLACE", "Texture / Displace"),
+            ("WAVE", "Wave"),
+            ("ARMATURE", "Joint / Armature Deform"),
+        ):
+            layout.operator("object.modifier_add", text=label).type = modifier
+        layout.separator()
+        layout.label(text="Weights")
+        layout.operator("object.vertex_group_add", text="Create Weight Set")
+        layout.operator("object.vertex_group_normalize_all", text="Normalize Weights")
+        layout.operator("object.vertex_group_mirror", text="Mirror Weights")
+
+
+class FORGE_MT_windows(bpy.types.Menu):
+    bl_label = "Windows"
+    bl_idname = "FORGE_MT_windows"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Panel Layout", icon="WINDOW")
+        left = layout.operator("formforge.set_panel_side", text="Dock Panels Left", icon="TRIA_LEFT")
+        left.side = "LEFT"
+        right = layout.operator("formforge.set_panel_side", text="Dock Panels Right", icon="TRIA_RIGHT")
+        right.side = "RIGHT"
+        layout.operator("formforge.toggle_panels", text="Show / Hide Panels", icon="SIDEBAR")
+        layout.operator("formforge.reset_layout", text="Reset Layout (Right)", icon="FILE_REFRESH")
+        layout.separator()
+        layout.operator("formforge.open_dev_log", icon="TEXT")
+        layout.operator("formforge.export_diagnostics", icon="EXPORT")
+        layout.separator()
+        layout.operator("screen.userpref_show", text="Settings / Preferences", icon="PREFERENCES")
+        layout.operator("wm.console_toggle", text="System Console", icon="CONSOLE")
+
+
+class FORGE_MT_mesh_tools(bpy.types.Menu):
+    bl_label = "Mesh Tools"
+    bl_idname = "FORGE_MT_mesh_tools"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Tools", icon="TOOL_SETTINGS")
+        layout.operator("mesh.edge_face_add", text="Append / Create Polygon")
+        layout.operator("mesh.vert_connect_path", text="Connect")
+        layout.operator("transform.edge_crease", text="Crease Tool")
+        layout.operator("mesh.loopcut_slide", text="Insert Edge Loop")
+        layout.operator("formforge.multi_cut", text="Multi-Cut / Knife", icon="MOD_EDGESPLIT")
+        layout.operator("mesh.offset_edge_loops_slide", text="Offset Edge Loop")
+        layout.operator("transform.edge_slide", text="Slide Edge")
+        layout.operator("formforge.merge_vertices", text="Target Weld / Merge Vertices…")
+        layout.separator()
+        layout.label(text="Retopology")
+        layout.operator("formforge.make_live", text="Make Live", icon="SNAP_FACE")
+        layout.operator("formforge.remove_live", text="Remove Live", icon="X")
+        layout.operator("formforge.quad_draw", text="Quad Draw", icon="MOD_SHRINKWRAP")
+        layout.separator()
+        layout.label(text="Component Operations")
+        layout.operator("formforge.extrude_interactive", text="Extrude")
+        layout.operator("formforge.extrude_options", text="Extrude Options…")
+        layout.operator("formforge.bevel_interactive", text="Bevel")
+        layout.operator("formforge.bevel_options", text="Bevel Options…")
+        layout.operator("formforge.inset_options", text="Inset Options…")
+        layout.operator("formforge.bridge_options", text="Bridge Options…")
+        layout.operator("formforge.merge_vertices", text="Merge Vertices…")
+
+
+class FORGE_MT_mesh_display(bpy.types.Menu):
+    bl_label = "Mesh Display"
+    bl_idname = "FORGE_MT_mesh_display"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Normals")
+        layout.operator("mesh.normals_make_consistent", text="Conform Normals").inside = False
+        layout.operator("formforge.mesh_display", text="Reverse Normals").action = "REVERSE_NORMALS"
+        layout.operator("formforge.mesh_display", text="Harden Edge").action = "HARDEN_EDGES"
+        layout.operator("formforge.mesh_display", text="Soften Edge").action = "SOFTEN_EDGES"
+        layout.separator()
+        layout.operator("object.shade_smooth", text="Smooth Shading")
+        layout.operator("object.shade_flat", text="Flat Shading")
+        layout.operator("object.modifier_add", text="Weighted Normals").type = "WEIGHTED_NORMAL"
+        layout.operator("formforge.smooth_preview", text="Smooth Preview")
+        layout.operator("formforge.xray_toggle", text="X-Ray")
+        layout.separator()
+        layout.label(text="Vertex Colors")
+        layout.operator("geometry.color_attribute_add", text="Create Color Set")
+        layout.operator("geometry.color_attribute_remove", text="Delete Current Color Set")
+
+
+class FORGE_MT_native_modeling_tools(bpy.types.Menu):
+    """Expose Blender's interactive viewport tools with Maya-facing names."""
+
+    bl_label = "Interactive Tools"
+    bl_idname = "FORGE_MT_native_modeling_tools"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Transform", icon="ORIENTATION_LOCAL")
+        for tool_id, label, icon in (
+            ("builtin.move", "Move Tool", "TRANSFORM_MOVE"),
+            ("builtin.rotate", "Rotate Tool", "TRANSFORM_ROTATE"),
+            ("builtin.scale", "Scale Tool", "TRANSFORM_SCALE"),
+            ("builtin.transform", "Universal Manipulator", "ORIENTATION_GIMBAL"),
+        ):
+            op = layout.operator("wm.tool_set_by_id", text=label, icon=icon)
+            op.name = tool_id
+        layout.separator()
+        layout.label(text="Maya Polygon Tools", icon="MESH_DATA")
+        for tool_id, label, icon in (
+            ("builtin.extrude_region", "Extrude", "ORIENTATION_NORMAL"),
+            ("builtin.inset_faces", "Inset", "SELECT_SET"),
+            ("builtin.bevel", "Bevel", "MOD_BEVEL"),
+            ("builtin.loop_cut", "Insert Edge Loop", "MOD_EDGESPLIT"),
+            ("builtin.knife", "Multi-Cut / Knife", "MOD_EDGESPLIT"),
+            ("builtin.poly_build", "Append to Polygon / Poly Build", "MESH_GRID"),
+            ("builtin.spin", "Spin / Revolve Components", "MOD_SCREW"),
+            ("builtin.smooth", "Smooth Components", "MOD_SMOOTH"),
+            ("builtin.shrink_fatten", "Push / Pull Along Normals", "MOD_SOLIDIFY"),
+            ("builtin.rip_region", "Detach / Rip", "UNLINKED"),
+        ):
+            row = layout.row()
+            row.enabled = context.mode == "EDIT_MESH"
+            op = row.operator("wm.tool_set_by_id", text=label, icon=icon)
+            op.name = tool_id
+        layout.separator()
+        layout.label(text="Tool Parameters", icon="TOOL_SETTINGS")
+        layout.operator("screen.redo_last", text="Adjust Last Operation…", icon="PREFERENCES")
+        layout.label(text="Live options appear in Blender's Tool Settings")
+
+
+class FORGE_MT_native_modifiers(bpy.types.Menu):
+    bl_label = "Blender Modifiers"
+    bl_idname = "FORGE_MT_native_modifiers"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Non-destructive Modeling", icon="MODIFIER")
+        for modifier, label, icon in (
+            ("MIRROR", "Mirror", "MOD_MIRROR"),
+            ("ARRAY", "Array", "MOD_ARRAY"),
+            ("BEVEL", "Bevel", "MOD_BEVEL"),
+            ("SOLIDIFY", "Solidify / Thickness", "MOD_SOLIDIFY"),
+            ("SUBSURF", "Subdivision Surface", "MOD_SUBSURF"),
+            ("SIMPLE_DEFORM", "Bend / Twist / Taper", "MOD_SIMPLEDEFORM"),
+            ("SHRINKWRAP", "Shrinkwrap", "MOD_SHRINKWRAP"),
+            ("REMESH", "Remesh", "MOD_REMESH"),
+            ("DECIMATE", "Reduce / Decimate", "MOD_DECIM"),
+            ("NODES", "Geometry Nodes", "GEOMETRY_NODES"),
+        ):
+            row = layout.row()
+            row.enabled = context.mode == "OBJECT" and context.active_object is not None
+            op = row.operator("object.modifier_add", text=label, icon=icon)
+            op.type = modifier
+
+
+class FORGE_MT_curves(bpy.types.Menu):
+    bl_label = "Curves"
+    bl_idname = "FORGE_MT_curves"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Create", icon="CURVE_DATA")
+        layout.operator("curve.primitive_bezier_curve_add", text="Bezier Curve")
+        layout.operator("curve.primitive_bezier_circle_add", text="Bezier Circle")
+        layout.operator("curve.primitive_nurbs_curve_add", text="NURBS Curve")
+        layout.separator()
+        layout.label(text="Edit Curves", icon="EDITMODE_HLT")
+        layout.operator("curve.extrude", text="Extrude")
+        layout.operator("curve.make_segment", text="Attach Curves")
+        layout.operator("curve.separate", text="Detach Curves")
+        layout.operator("curve.cyclic_toggle", text="Open / Close Curves")
+        layout.operator("curve.switch_direction", text="Reverse Curve Direction")
+        layout.operator("curve.spline_type_set", text="Convert Curve Type")
+        layout.operator("curve.handle_type_set", text="Edit Point / Handle Type")
+        layout.operator("curve.smooth", text="Smooth Curve")
+        layout.operator("curve.tilt_clear", text="Reset Twist")
+        layout.separator()
+        layout.label(text="Curve Modeling", icon="MOD_CURVE")
+        layout.operator("formforge.edges_to_curve", text="Curve from Selected Edges")
+        layout.operator("formforge.curve_bevel_setup", text="Sweep Mesh / Pipe Options…")
+        layout.operator("formforge.sweep_face_curve", text="Sweep Selected Face Along Curve…")
+        layout.operator("formforge.convert_curve_mesh", text="Convert to Polygons")
+        layout.separator()
+        layout.label(text="Blender", icon="BLENDER")
+        layout.operator("object.modifier_add", text="Curve Modifier").type = "CURVE"
+        layout.operator("object.modifier_add", text="Geometry Nodes").type = "NODES"
+
+
+class FORGE_MT_surfaces(bpy.types.Menu):
+    bl_label = "Surfaces"
+    bl_idname = "FORGE_MT_surfaces"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Create NURBS Surfaces", icon="SURFACE_DATA")
+        layout.operator("surface.primitive_nurbs_surface_plane_add", text="NURBS Plane")
+        layout.operator("surface.primitive_nurbs_surface_cylinder_add", text="NURBS Cylinder")
+        layout.operator("surface.primitive_nurbs_surface_sphere_add", text="NURBS Sphere")
+        layout.operator("surface.primitive_nurbs_surface_torus_add", text="NURBS Torus")
+        layout.separator()
+        layout.label(text="Create Surfaces", icon="MOD_SCREW")
+        layout.operator("formforge.sweep_face_curve", text="Curve Extrude / Sweep…")
+        layout.operator("object.modifier_add", text="Revolve").type = "SCREW"
+        layout.operator("object.modifier_add", text="Planar / Fill").type = "SOLIDIFY"
+        layout.operator("object.modifier_add", text="Birail / Curve Deform").type = "CURVE"
+        layout.operator("object.modifier_add", text="Bevel Plus").type = "BEVEL"
+        layout.separator()
+        layout.label(text="Edit Surfaces", icon="EDITMODE_HLT")
+        layout.operator("curve.extrude", text="Extrude Surface")
+        layout.operator("curve.make_segment", text="Attach Surfaces")
+        layout.operator("curve.separate", text="Detach Surfaces")
+        layout.operator("curve.switch_direction", text="Reverse Surface Direction")
+        layout.operator("formforge.convert_curve_mesh", text="Convert Surface to Polygons")
+        layout.separator()
+        layout.label(text="Blender", icon="BLENDER")
+        layout.operator("object.modifier_add", text="Skin Modifier").type = "SKIN"
+        layout.operator("object.modifier_add", text="Subdivision Surface").type = "SUBSURF"
+
+
+class FORGE_MT_uv(bpy.types.Menu):
+    bl_label = "UV"
+    bl_idname = "FORGE_MT_uv"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("formforge.open_uv_editor", text="UV Editor", icon="UV")
+        layout.operator("formforge.open_uv_sets", text="UV Set Editor", icon="GROUP_UVS")
+        layout.separator()
+        layout.label(text="Create")
+        layout.operator("formforge.assign_checker_shader", text="Assign Checker Shader")
+        for method, label in (
+            ("AUTOMATIC", "Automatic"),
+            ("BEST_PLANE", "Best Plane"),
+            ("CAMERA", "Camera-based"),
+            ("CONTOUR", "Contour Stretch"),
+            ("NORMAL", "Normal-based"),
+            ("CYLINDER", "Cylindrical"),
+            ("PLANAR", "Planar"),
+            ("SPHERE", "Spherical"),
+        ):
+            layout.operator("formforge.uv_project", text=label).method = method
+        layout.separator()
+        layout.label(text="Cut / Sew")
+        for action, label in (
+            ("AUTO", "Auto Seams"),
+            ("CUT", "Cut UV Edges"),
+            ("SEW", "Sew UV Edges"),
+            ("SPLIT", "Split UVs"),
+            ("DELETE", "Delete UVs"),
+            ("MERGE", "Merge UVs"),
+        ):
+            layout.operator("formforge.uv_seam_action", text=label).action = action
+        layout.separator()
+        layout.label(text="Tools")
+        layout.operator("uv.unwrap", text="Unwrap")
+        layout.operator("uv.pack_islands", text="Layout / Pack Islands")
+        layout.operator("uv.average_islands_scale", text="Normalize Texel Density")
+        layout.operator("uv.minimize_stretch", text="Relax UVs")
+
+
+class FORGE_MT_generate(bpy.types.Menu):
+    bl_label = "Generate"
+    bl_idname = "FORGE_MT_generate"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("formforge.maya_mirror", text="Mirror…")
+        for modifier, label in (
+            ("ARRAY", "Array"),
+            ("SOLIDIFY", "Solidify"),
+            ("BOOLEAN", "Boolean"),
+            ("REMESH", "Remesh"),
+            ("SUBSURF", "Subdivision Surface"),
+        ):
+            op = layout.operator("object.modifier_add", text=label)
+            op.type = modifier
+
+
+class FORGE_MT_cache(bpy.types.Menu):
+    bl_label = "Cache"
+    bl_idname = "FORGE_MT_cache"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("ptcache.bake_all", text="Bake All Dynamics").bake = True
+        layout.operator("ptcache.free_bake_all", text="Delete All Caches")
+
+
+class FORGE_MT_component_pie(bpy.types.Menu):
+    bl_label = "FormForge Component Marking Menu"
+    bl_idname = "FORGE_MT_component_pie"
+
+    def draw(self, context):
+        pie = self.layout.menu_pie()
+        op = pie.operator("formforge.component_mode", text="Vertex", icon="VERTEXSEL")
+        op.mode = "VERT"
+        op = pie.operator("formforge.component_mode", text="Face", icon="FACESEL")
+        op.mode = "FACE"
+        op = pie.operator("formforge.component_mode", text="Object", icon="OBJECT_DATA")
+        op.mode = "OBJECT"
+        op = pie.operator("formforge.component_mode", text="Edge", icon="EDGESEL")
+        op.mode = "EDGE"
+        select_operator = "mesh.select_all" if context.mode == "EDIT_MESH" else "object.select_all"
+        pie.operator(select_operator, text="Select All").action = "SELECT"
+        pie.operator(select_operator, text="Deselect All").action = "DESELECT"
+
+
+class FORGE_MT_modeling_pie(bpy.types.Menu):
+    bl_label = "FormForge Modeling Marking Menu"
+    bl_idname = "FORGE_MT_modeling_pie"
+
+    def draw(self, context):
+        pie = self.layout.menu_pie()
+        if context.mode == "EDIT_MESH":
+            pie.operator("formforge.extrude_interactive", text="Extrude", icon="ORIENTATION_NORMAL")
+            pie.operator("formforge.bevel_interactive", text="Bevel", icon="MOD_BEVEL")
+            pie.operator("formforge.multi_cut", text="Multi-Cut", icon="MOD_EDGESPLIT")
+            pie.operator("mesh.loopcut_slide", text="Edge Loop", icon="MOD_EDGESPLIT")
+            pie.operator("formforge.bridge_options", text="Bridge Options…")
+            pie.operator("mesh.merge", text="Merge")
+            pie.operator("mesh.inset", text="Inset")
+            pie.operator("mesh.dissolve_mode", text="Dissolve")
+        else:
+            pie.operator("formforge.freeze_transforms", text="Freeze Transforms", icon="CHECKMARK")
+            pie.operator("formforge.center_pivot", text="Center Pivot", icon="PIVOT_BOUNDBOX")
+            pie.operator("formforge.smooth_preview", text="Smooth Preview", icon="MOD_SUBSURF")
+            pie.operator("formforge.delete_history", text="Delete History", icon="TRASH")
+            pie.operator("object.duplicate_move", text="Duplicate", icon="DUPLICATE")
+            pie.operator("object.delete", text="Delete", icon="X")
+            pie.operator("formforge.quad_draw", text="Quad Draw", icon="MOD_SHRINKWRAP")
+
+
+class FORGE_MT_context_actions_pie(bpy.types.Menu):
+    bl_label = "FormForge Context Actions"
+    bl_idname = "FORGE_MT_context_actions_pie"
+
+    def draw(self, context):
+        pie = self.layout.menu_pie()
+        if context.mode == "EDIT_MESH":
+            pie.operator("mesh.merge", text="Merge Vertices", icon="AUTOMERGE_ON").type = "CENTER"
+            pie.operator("mesh.dissolve_mode", text="Dissolve", icon="X")
+            pie.operator("mesh.delete", text="Delete Components", icon="TRASH").type = "VERT"
+            pie.operator("mesh.split", text="Detach / Split", icon="UNLINKED")
+            pie.operator("mesh.select_linked", text="Select Shell", icon="LINKED")
+            pie.operator("mesh.select_more", text="Grow Selection", icon="ADD")
+            pie.operator("mesh.select_less", text="Shrink Selection", icon="REMOVE")
+            pie.operator("formforge.quad_draw", text="Quad Draw", icon="MOD_SHRINKWRAP")
+        else:
+            pie.operator("object.join", text="Combine", icon="AUTOMERGE_ON")
+            pie.operator("object.delete", text="Delete", icon="TRASH")
+            pie.operator("object.duplicate_move", text="Duplicate", icon="DUPLICATE")
+            pie.operator("formforge.toggle_isolate_selected", text="Isolate Select", icon="HIDE_OFF")
+            pie.operator("formforge.center_pivot", text="Center Pivot", icon="PIVOT_BOUNDBOX")
+            pie.operator("formforge.freeze_transforms", text="Freeze Transforms", icon="CHECKMARK")
+            pie.operator("formforge.delete_history", text="Delete History", icon="X")
+            pie.operator("formforge.quad_draw", text="Quad Draw", icon="MOD_SHRINKWRAP")
+
+
+class FORGE_MT_quad_draw_options_pie(bpy.types.Menu):
+    bl_label = "Quad Draw Options"
+    bl_idname = "FORGE_MT_quad_draw_options_pie"
+
+    def draw(self, context):
+        pie = self.layout.menu_pie()
+        for mode, label, icon in (
+            ("EDGE", "Extend Edge", "EDGESEL"),
+            ("LOOP", "Extend Loop", "LOOP_FORWARDS"),
+            ("BORDER", "Extend Border", "SELECT_EXTEND"),
+        ):
+            op = pie.operator("wm.context_set_enum", text=label, icon=icon)
+            op.data_path = "scene.formforge_quad_extend_mode"
+            op.value = mode
+        pie.operator(
+            "wm.context_toggle",
+            text="Toggle Auto-weld",
+            icon="AUTOMERGE_ON",
+        ).data_path = "scene.formforge_quad_auto_weld"
+        pie.operator(
+            "wm.context_toggle",
+            text="Toggle Symmetry",
+            icon="MOD_MIRROR",
+        ).data_path = "scene.formforge_quad_symmetry"
+
+
+class FORGE_MT_ui_profile(bpy.types.Menu):
+    bl_label = "Application"
+    bl_idname = "FORGE_MT_ui_profile"
+
+    def draw(self, context):
+        layout = self.layout
+        active = _ui_profile(context)
+        for profile, label, icon in (
+            ("BLENDER", "Blender", "BLENDER"),
+            ("MAYA", "Maya", "MESH_CUBE"),
+            ("ZBRUSH", "ZBrush", "SCULPTMODE_HLT"),
+            ("MARVELOUS", "Marvelous Designer (Coming Soon)", "MOD_CLOTH"),
+            ("SUBSTANCE", "Substance Painter (Coming Soon)", "BRUSH_DATA"),
+        ):
+            row = layout.row()
+            row.enabled = profile in {"BLENDER", "MAYA", "ZBRUSH"}
+            op = row.operator(
+                "formforge.switch_ui_profile",
+                text=label,
+                icon="CHECKMARK" if profile == active else icon,
+            )
+            op.profile = profile
+
+
+class FORGE_MT_maya_menu_set(bpy.types.Menu):
+    bl_label = "Menu Set"
+    bl_idname = "FORGE_MT_maya_menu_set"
+
+    def draw(self, context):
+        layout = self.layout
+        active = _maya_menu_set(context)
+        for menu_set, label in (
+            ("MODELING", "Modeling"),
+            ("RIGGING", "Rigging"),
+            ("ANIMATION", "Animation"),
+            ("FX", "FX"),
+            ("RENDERING", "Rendering"),
+        ):
+            op = layout.operator(
+                "formforge.set_maya_menu_set",
+                text=label,
+                icon="CHECKMARK" if menu_set == active else "BLANK1",
+            )
+            op.menu_set = menu_set
+
+
+class FORGE_MT_zbrush_brushes(bpy.types.Menu):
+    bl_label = "Brush"
+    bl_idname = "FORGE_MT_zbrush_brushes"
+
+    def draw(self, _context):
+        layout = self.layout
+        for identifier, label in (
+            ("builtin_brush.Draw", "Standard"),
+            ("builtin_brush.Clay Strips", "Clay Buildup"),
+            ("builtin_brush.Crease", "Dam Standard"),
+            ("builtin_brush.Move", "Move"),
+            ("builtin_brush.Smooth", "Smooth"),
+            ("builtin_brush.Inflate", "Inflate"),
+            ("builtin_brush.Scrape", "Trim / Scrape"),
+        ):
+            op = layout.operator("formforge.sculpt_brush", text=label)
+            op.tool = identifier
+
+
+class FORGE_MT_zbrush_subtool(bpy.types.Menu):
+    bl_label = "SubTool"
+    bl_idname = "FORGE_MT_zbrush_subtool"
+
+    def draw(self, _context):
+        layout = self.layout
+        for action, label, icon in (
+            ("DUPLICATE", "Duplicate", "DUPLICATE"),
+            ("SOLO", "Solo", "HIDE_OFF"),
+            ("SHOW_ALL", "Show All", "HIDE_OFF"),
+            ("DELETE", "Delete", "TRASH"),
+        ):
+            op = layout.operator("formforge.subtool_action", text=label, icon=icon)
+            op.action = action
+
+
+class FORGE_MT_rigging(bpy.types.Menu):
+    bl_label = "Rigging"
+    bl_idname = "FORGE_MT_rigging"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Skeleton", icon="ARMATURE_DATA")
+        layout.operator("object.armature_add", text="Create Joints / Armature", icon="ARMATURE_DATA")
+        layout.operator("armature.extrude_move", text="Insert Joint / Extend Joint")
+        layout.operator("armature.subdivide", text="Insert Joints")
+        layout.operator("armature.symmetrize", text="Mirror Joints")
+        layout.operator("armature.duplicate_move", text="Duplicate Joint")
+        layout.operator("armature.delete", text="Remove Joint")
+        layout.separator()
+        layout.label(text="Skin", icon="MOD_ARMATURE")
+        layout.operator("object.parent_set", text="Bind Skin / Smooth Bind", icon="CONSTRAINT_BONE").type = "ARMATURE_AUTO"
+        layout.operator("object.parent_set", text="Rigid Bind / Empty Groups").type = "ARMATURE_NAME"
+        layout.operator("object.parent_clear", text="Unbind Skin").type = "CLEAR_KEEP_TRANSFORM"
+        layout.operator("object.vertex_group_normalize_all", text="Normalize Weights")
+        layout.operator("object.vertex_group_mirror", text="Mirror Skin Weights")
+        layout.operator("paint.weight_from_bones", text="Assign Automatic Weights").type = "AUTOMATIC"
+        layout.separator()
+        layout.label(text="Constraints", icon="CONSTRAINT_BONE")
+        for constraint, label in (
+            ("IK", "IK Handle"),
+            ("COPY_LOCATION", "Point Constraint"),
+            ("COPY_ROTATION", "Orient Constraint"),
+            ("COPY_TRANSFORMS", "Parent Constraint"),
+            ("TRACK_TO", "Aim Constraint"),
+            ("LIMIT_DISTANCE", "Pole Vector / Distance Constraint"),
+        ):
+            layout.operator("pose.constraint_add", text=label).type = constraint
+        layout.separator()
+        layout.label(text="Deformers")
+        layout.menu("FORGE_MT_deform", text="Deform")
+        if context.mode == "POSE":
+            layout.separator()
+            layout.label(text="Pose")
+            layout.operator("pose.transforms_clear", text="Reset Pose")
+            layout.operator("pose.armature_apply", text="Set Current Pose as Rest Pose")
+        layout.separator()
+        layout.label(text="Blender", icon="BLENDER")
+        layout.operator("object.modifier_add", text="Armature Modifier").type = "ARMATURE"
+        layout.operator("object.modifier_add", text="Surface Deform").type = "SURFACE_DEFORM"
+
+
+class FORGE_MT_animation(bpy.types.Menu):
+    bl_label = "Animation"
+    bl_idname = "FORGE_MT_animation"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="Keys", icon="KEY_HLT")
+        layout.operator("anim.keyframe_insert_menu", text="Set Key", icon="KEY_HLT")
+        layout.operator("anim.keyframe_delete_v3d", text="Delete Key", icon="KEY_DEHLT")
+        layout.operator("anim.keyframe_clear_v3d", text="Delete All Keys")
+        layout.operator("screen.keyframe_jump", text="Previous Keyframe").next = False
+        layout.operator("screen.keyframe_jump", text="Next Keyframe").next = True
+        layout.separator()
+        layout.label(text="Playback", icon="PLAY")
+        layout.operator("screen.animation_play", text="Play / Stop", icon="PLAY")
+        layout.operator("screen.frame_jump", text="Go to Start").end = False
+        layout.operator("screen.frame_jump", text="Go to End").end = True
+        layout.separator()
+        layout.label(text="Pose Animation", icon="POSE_HLT")
+        layout.operator("pose.breakdown", text="Breakdown")
+        layout.operator("pose.blend_to_neighbor", text="Blend to Neighbour")
+        layout.operator("pose.push", text="Push Pose")
+        layout.operator("pose.relax", text="Relax Pose")
+        layout.separator()
+        layout.label(text="Editors")
+        layout.operator("screen.space_type_set_or_cycle", text="Graph Editor").space_type = "GRAPH_EDITOR"
+        layout.operator("screen.space_type_set_or_cycle", text="Dope Sheet").space_type = "DOPESHEET_EDITOR"
+        layout.operator("screen.space_type_set_or_cycle", text="Nonlinear Animation").space_type = "NLA_EDITOR"
+        layout.separator()
+        layout.label(text="Blender", icon="BLENDER")
+        layout.operator("screen.space_type_set_or_cycle", text="Drivers Editor").space_type = "GRAPH_EDITOR"
+        layout.operator("nla.bake", text="Bake Action…")
+
+
+class FORGE_MT_fx(bpy.types.Menu):
+    bl_label = "FX"
+    bl_idname = "FORGE_MT_fx"
+
+    def draw(self, _context):
+        layout = self.layout
+        for modifier, label in (
+            ("CLOTH", "nCloth / Cloth"),
+            ("FLUID", "Fluid"),
+            ("DYNAMIC_PAINT", "Dynamic Paint"),
+            ("SOFT_BODY", "Soft Body"),
+        ):
+            layout.operator("object.modifier_add", text=label).type = modifier
+        layout.menu("FORGE_MT_cache", text="Cache")
+
+
+class FORGE_MT_rendering(bpy.types.Menu):
+    bl_label = "Rendering"
+    bl_idname = "FORGE_MT_rendering"
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.operator("render.render", text="Render Current Frame", icon="RENDER_STILL")
+        layout.operator("render.render", text="Render Animation", icon="RENDER_ANIMATION").animation = True
+        layout.operator("object.light_add", text="Create Light", icon="LIGHT")
+        layout.operator("object.camera_add", text="Create Camera", icon="CAMERA_DATA")
+        layout.operator("formforge.view_active_camera", text="Look Through Camera")
+
+
+def _draw_maya_context_set(layout, context):
+    menu_set = _maya_menu_set(context)
+    if menu_set == "MODELING":
+        layout.menu("FORGE_MT_create")
+        layout.menu("FORGE_MT_modify")
+        layout.menu("FORGE_MT_mesh")
+        layout.menu("FORGE_MT_edit_mesh")
+        layout.menu("FORGE_MT_mesh_tools")
+        layout.menu("FORGE_MT_native_modeling_tools", text="Interactive Tools")
+        layout.menu("FORGE_MT_native_modifiers", text="Blender Modifiers")
+        layout.menu("FORGE_MT_mesh_display")
+        layout.menu("FORGE_MT_curves")
+        layout.menu("FORGE_MT_surfaces")
+        layout.menu("FORGE_MT_deform")
+        layout.menu("FORGE_MT_uv")
+    elif menu_set == "RIGGING":
+        layout.menu("FORGE_MT_create")
+        layout.menu("FORGE_MT_rigging")
+        layout.menu("FORGE_MT_deform")
+    elif menu_set == "ANIMATION":
+        layout.menu("FORGE_MT_animation")
+        layout.menu("FORGE_MT_deform")
+    elif menu_set == "FX":
+        layout.menu("FORGE_MT_fx")
+        layout.menu("FORGE_MT_cache")
+    elif menu_set == "RENDERING":
+        layout.menu("FORGE_MT_rendering")
+        layout.menu("FORGE_MT_display")
+
+
+def draw_maya_menus(self, context):
+    if _ui_profile(context) == "BLENDER":
+        _ORIGINAL_VIEW3D_MENU_DRAW(self, context)
+        return
+    if _ui_profile(context) == "ZBRUSH":
+        self.layout.menu("VIEW3D_MT_view")
+        self.layout.menu("FORGE_MT_zbrush_brushes")
+        self.layout.menu("FORGE_MT_zbrush_subtool")
+        self.layout.menu("FORGE_MT_deform")
+        self.layout.menu("FORGE_MT_display")
+        return
+    self.layout.menu("VIEW3D_MT_view")
+    self.layout.menu("FORGE_MT_select")
+    _draw_maya_context_set(self.layout, context)
+    self.layout.menu("FORGE_MT_display")
+    self.layout.menu("FORGE_MT_windows")
+
+
+def draw_formforge_topbar(self, context):
+    if _ui_profile(context) == "BLENDER":
+        self.layout.menu(
+            "FORGE_MT_ui_profile",
+            text="Blender",
+            icon="BLENDER",
+        )
+        _ORIGINAL_TOPBAR_DRAW(self, context)
+        return
+    layout = self.layout
+    layout.menu(
+        "FORGE_MT_ui_profile",
+        text={"BLENDER": "Blender", "MAYA": "Maya", "ZBRUSH": "ZBrush"}.get(_ui_profile(context), "FormForge"),
+        icon="DOWNARROW_HLT",
+    )
+    if _ui_profile(context) == "MAYA":
+        layout.menu(
+            "FORGE_MT_maya_menu_set",
+            text=_maya_menu_set(context).title(),
+            icon="DOWNARROW_HLT",
+        )
+    layout.menu("TOPBAR_MT_file")
+    layout.menu("TOPBAR_MT_edit")
+    if _ui_profile(context) == "ZBRUSH":
+        layout.menu("FORGE_MT_zbrush_brushes")
+        layout.menu("FORGE_MT_zbrush_subtool")
+        layout.menu("FORGE_MT_deform")
+        layout.menu("FORGE_MT_display")
+        layout.menu("FORGE_MT_windows")
+        layout.menu("TOPBAR_MT_help")
+        return
+    _draw_maya_context_set(layout, context)
+    layout.menu("FORGE_MT_display")
+    layout.menu("FORGE_MT_windows")
+    layout.menu("TOPBAR_MT_help")
+
+
+def draw_shelf(self, context):
+    if _ui_profile(context) == "BLENDER":
+        return
+    layout = self.layout
+    row = layout.row(align=True)
+    if _ui_profile(context) == "ZBRUSH":
+        for identifier, icon in (
+            ("builtin_brush.Draw", "BRUSH_DATA"),
+            ("builtin_brush.Clay Strips", "SCULPTMODE_HLT"),
+            ("builtin_brush.Crease", "MOD_BEVEL"),
+            ("builtin_brush.Move", "TRANSFORM_MOVE"),
+            ("builtin_brush.Smooth", "MOD_SMOOTH"),
+        ):
+            op = row.operator("formforge.sculpt_brush", text="", icon=icon)
+            op.tool = identifier
+        row.separator()
+        row.operator("formforge.sculpt_dyntopo", text="Dyntopo", icon="MOD_REMESH")
+        row.operator("formforge.sculpt_voxel_remesh", text="Remesh", icon="MOD_REMESH")
+        return
+    menu_set = _maya_menu_set(context)
+    if menu_set == "RIGGING":
+        row.label(text="Rigging", icon="ARMATURE_DATA")
+        row.operator("object.armature_add", text="", icon="ARMATURE_DATA")
+        row.operator("armature.extrude_move", text="", icon="ADD")
+        row.operator("armature.symmetrize", text="", icon="MOD_MIRROR")
+        row.separator()
+        row.operator("object.parent_set", text="", icon="CONSTRAINT_BONE").type = "ARMATURE_AUTO"
+        row.operator("object.vertex_group_normalize_all", text="", icon="GROUP_VERTEX")
+        row.operator("object.vertex_group_mirror", text="", icon="MOD_MIRROR")
+        row.separator()
+        row.operator("pose.constraint_add", text="", icon="CON_KINEMATIC").type = "IK"
+        row.operator("pose.constraint_add", text="", icon="CON_LOCLIKE").type = "COPY_LOCATION"
+        row.operator("pose.constraint_add", text="", icon="CON_ROTLIKE").type = "COPY_ROTATION"
+        return
+    if menu_set == "ANIMATION":
+        row.label(text="Animation", icon="ACTION")
+        row.operator("anim.keyframe_insert_menu", text="", icon="KEY_HLT")
+        row.operator("anim.keyframe_delete_v3d", text="", icon="KEY_DEHLT")
+        row.operator("screen.keyframe_jump", text="", icon="PREV_KEYFRAME").next = False
+        row.operator("screen.animation_play", text="", icon="PLAY")
+        row.operator("screen.keyframe_jump", text="", icon="NEXT_KEYFRAME").next = True
+        row.separator()
+        row.operator("pose.breakdown", text="", icon="IPO_EASE_IN_OUT")
+        row.operator("pose.blend_to_neighbor", text="", icon="ARROW_LEFTRIGHT")
+        row.operator("nla.bake", text="", icon="ACTION_TWEAK")
+        return
+    if menu_set == "FX":
+        row.operator("object.modifier_add", text="", icon="MOD_CLOTH").type = "CLOTH"
+        row.operator("object.modifier_add", text="", icon="MOD_FLUIDSIM").type = "FLUID"
+        row.operator("object.modifier_add", text="", icon="MOD_DYNAMICPAINT").type = "DYNAMIC_PAINT"
+        return
+    if menu_set == "RENDERING":
+        row.operator("render.render", text="", icon="RENDER_STILL")
+        row.operator("object.light_add", text="", icon="LIGHT")
+        row.operator("object.camera_add", text="", icon="CAMERA_DATA")
+        return
+    row.label(text="Maya Shelf", icon="MESH_GRID")
+    tabs = row.row(align=True)
+    tabs.prop(context.scene, "formforge_maya_shelf_tab", expand=True)
+    row.separator()
+    shelf = context.scene.formforge_maya_shelf_tab
+    if shelf == "CURVES":
+        row.operator("curve.primitive_bezier_curve_add", text="", icon="CURVE_BEZCURVE")
+        row.operator("curve.primitive_nurbs_curve_add", text="", icon="CURVE_NCURVE")
+        row.operator("formforge.edges_to_curve", text="", icon="EDGESEL")
+        row.operator("formforge.curve_bevel_setup", text="", icon="CURVE_DATA")
+        row.operator("formforge.sweep_face_curve", text="", icon="MOD_CURVE")
+    elif shelf == "SURFACES":
+        row.operator("formforge.sweep_face_curve", text="", icon="MOD_CURVE")
+        row.operator("formforge.curve_bevel_setup", text="", icon="CURVE_DATA")
+        row.operator("formforge.convert_curve_mesh", text="", icon="MESH_DATA")
+        row.operator("object.modifier_add", text="", icon="MOD_SCREW").type = "SCREW"
+        row.operator("object.modifier_add", text="", icon="MOD_SOLIDIFY").type = "SOLIDIFY"
+    elif shelf == "RIGGING":
+        row.operator("object.armature_add", text="", icon="ARMATURE_DATA")
+        row.operator("armature.extrude_move", text="", icon="ADD")
+        row.operator("armature.symmetrize", text="", icon="MOD_MIRROR")
+        row.operator("object.parent_set", text="", icon="CONSTRAINT_BONE").type = "ARMATURE_AUTO"
+        row.operator("pose.constraint_add", text="", icon="CON_KINEMATIC").type = "IK"
+        row.operator("object.vertex_group_normalize_all", text="", icon="GROUP_VERTEX")
+    elif shelf == "ANIMATION":
+        row.operator("anim.keyframe_insert_menu", text="", icon="KEY_HLT")
+        row.operator("anim.keyframe_delete_v3d", text="", icon="KEY_DEHLT")
+        row.operator("screen.keyframe_jump", text="", icon="PREV_KEYFRAME").next = False
+        row.operator("screen.animation_play", text="", icon="PLAY")
+        row.operator("screen.keyframe_jump", text="", icon="NEXT_KEYFRAME").next = True
+        row.operator("pose.breakdown", text="", icon="IPO_EASE_IN_OUT")
+        row.operator("nla.bake", text="", icon="ACTION_TWEAK")
+    elif shelf == "UV":
+        row.operator("formforge.open_uv_editor", text="", icon="UV")
+        row.operator("formforge.uv_project", text="", icon="MOD_UVPROJECT").method = "AUTOMATIC"
+        row.operator("formforge.assign_checker_shader", text="", icon="TEXTURE")
+    elif shelf == "SCULPT":
+        op = row.operator("formforge.switch_ui_profile", text="", icon="SCULPTMODE_HLT")
+        op.profile = "ZBRUSH"
+    else:
+        row.operator("formforge.add_primitive", text="", icon="MESH_CUBE").primitive = "CUBE"
+        row.operator("formforge.add_primitive", text="", icon="MESH_UVSPHERE").primitive = "SPHERE"
+        row.operator("formforge.add_primitive", text="", icon="MESH_CYLINDER").primitive = "CYLINDER"
+        row.separator()
+        row.operator("formforge.extrude_interactive", text="", icon="ORIENTATION_NORMAL")
+        row.operator("formforge.inset_options", text="", icon="SELECT_SET")
+        row.operator("formforge.bevel_interactive", text="", icon="MOD_BEVEL")
+        row.operator("formforge.circularize_components", text="", icon="MESH_CIRCLE")
+        row.operator("formforge.bridge_options", text="", icon="AUTOMERGE_ON")
+        row.operator("formforge.multi_cut", text="", icon="MOD_EDGESPLIT")
+        row.operator("mesh.loopcut_slide", text="", icon="MOD_EDGESPLIT")
+        row.operator("formforge.quad_draw", text="", icon="MOD_SHRINKWRAP")
+        row.separator()
+        for tool_id, icon in (
+            ("builtin.move", "TRANSFORM_MOVE"),
+            ("builtin.extrude_region", "ORIENTATION_NORMAL"),
+            ("builtin.inset_faces", "SELECT_SET"),
+            ("builtin.bevel", "MOD_BEVEL"),
+            ("builtin.loop_cut", "MOD_EDGESPLIT"),
+            ("builtin.knife", "MOD_EDGESPLIT"),
+            ("builtin.poly_build", "MESH_GRID"),
+        ):
+            op = row.operator("wm.tool_set_by_id", text="", icon=icon)
+            op.name = tool_id
+
+
+def draw_shelf_anchor(self, context):
+    """Always-visible access to the shelf when the Tool Header is hidden."""
+    if _ui_profile(context) != "MAYA":
+        return
+    layout = self.layout
+    layout.separator()
+    layout.popover(
+        panel="FORGE_PT_quick_shelf",
+        text="Shelf",
+        icon="MESH_GRID",
+    )
+
+
+class FORGE_PT_quick_shelf(bpy.types.Panel):
+    bl_label = "FormForge Shelf"
+    bl_idname = "FORGE_PT_quick_shelf"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_order = 0
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def draw(self, context):
+        layout = self.layout
+        tabs = layout.row(align=True)
+        tabs.prop(context.scene, "formforge_maya_shelf_tab", expand=True)
+        layout.separator()
+        row = layout.row(align=True)
+        for mode, label, icon in (
+            ("OBJECT", "Object", "OBJECT_DATA"),
+            ("VERT", "Vertex", "VERTEXSEL"),
+            ("EDGE", "Edge", "EDGESEL"),
+            ("FACE", "Face", "FACESEL"),
+        ):
+            op = row.operator("formforge.component_mode", text=label, icon=icon)
+            op.mode = mode
+        layout.separator()
+        box = layout.box()
+        box.label(text="Polygon Modeling", icon="MESH_DATA")
+        grid = box.grid_flow(columns=4, align=True)
+        for key, label, icon in (
+            ("CUBE", "Cube", "MESH_CUBE"),
+            ("SPHERE", "Sphere", "MESH_UVSPHERE"),
+            ("CYLINDER", "Cylinder", "MESH_CYLINDER"),
+            ("PLANE", "Plane", "MESH_PLANE"),
+        ):
+            grid.operator("formforge.add_primitive", text=label, icon=icon).primitive = key
+        if context.mode == "EDIT_MESH":
+            box = layout.box()
+            box.label(text="Components", icon="EDITMODE_HLT")
+            grid = box.grid_flow(columns=2, align=True)
+            grid.operator("formforge.extrude_interactive", text="Extrude")
+            grid.operator("formforge.bevel_interactive", text="Bevel")
+            grid.operator("mesh.loopcut_slide", text="Edge Loop")
+            grid.operator("formforge.multi_cut", text="Multi-Cut")
+        else:
+            layout.operator("formforge.quad_draw", text="Quad Draw / Retopology", icon="MOD_SHRINKWRAP")
+        if context.scene.formforge_quad_creation_mode in {"DOTS", "STROKES", "CONTOURS"}:
+            layout.operator(
+                "formforge.quad_draw_clear_dots",
+                text="Clear Quad Draw Dots / Guides",
+                icon="X",
+            )
+            layout.label(text="Emergency shortcut: Ctrl + Alt + Backspace")
+        layout.separator()
+        layout.label(text="Alt + RMB drag: Dolly", icon="VIEW_ZOOM")
+        layout.label(text="V + Move axis: Point Snap", icon="SNAP_VERTEX")
+        layout.label(text="B: Soft Selection   Ctrl+1: Isolate", icon="EVENT_B")
+
+
+class FORGE_PT_channel_box(bpy.types.Panel):
+    bl_label = "Channel Box"
+    bl_idname = "FORGE_PT_channel_box"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def draw(self, context):
+        layout = self.layout
+        obj = context.active_object
+        if not obj:
+            layout.label(text="No object selected", icon="INFO")
+            return
+        layout.label(text=obj.name, icon="OBJECT_DATA")
+        col = layout.column(align=True)
+        col.prop(obj, "location", text="Translate")
+        col.prop(obj, "rotation_euler", text="Rotate")
+        col.prop(obj, "scale", text="Scale")
+        if obj.type == "MESH":
+            layout.separator()
+            layout.label(text=f"Vertices: {len(obj.data.vertices):,}")
+            layout.label(text=f"Edges: {len(obj.data.edges):,}")
+            layout.label(text=f"Faces: {len(obj.data.polygons):,}")
+
+
+class FORGE_PT_modeling(bpy.types.Panel):
+    bl_label = "Modeling Toolkit"
+    bl_idname = "FORGE_PT_modeling"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def draw(self, context):
+        layout = self.layout
+        grid = layout.grid_flow(columns=3, align=True)
+        for key, label, icon in (
+            ("CUBE", "Cube", "MESH_CUBE"),
+            ("SPHERE", "Sphere", "MESH_UVSPHERE"),
+            ("CYLINDER", "Cylinder", "MESH_CYLINDER"),
+            ("PLANE", "Plane", "MESH_PLANE"),
+            ("TORUS", "Torus", "MESH_TORUS"),
+            ("CONE", "Cone", "MESH_CONE"),
+        ):
+            grid.operator("formforge.add_primitive", text=label, icon=icon).primitive = key
+        layout.separator()
+
+        # Keep the essential polygon tools in a stable, prominent location.
+        # Earlier builds placed them deep inside the EDIT_MESH branch, so they
+        # disappeared entirely in Object Mode and looked unimplemented.
+        polygon = layout.box()
+        polygon.label(text="Polygon Modeling Tools", icon="MESH_DATA")
+        edit_mesh = context.mode == "EDIT_MESH"
+        row = polygon.row(align=True)
+        row.enabled = edit_mesh
+        row.operator("formforge.extrude_interactive", text="Extrude", icon="ORIENTATION_NORMAL")
+        row.operator("formforge.bevel_interactive", text="Bevel", icon="MOD_BEVEL")
+        row = polygon.row(align=True)
+        row.enabled = edit_mesh
+        row.operator("formforge.inset_options", text="Inset", icon="SELECT_SET")
+        row.operator("formforge.multicut_loop", text="Edge Loop", icon="MOD_EDGESPLIT")
+        row = polygon.row(align=True)
+        row.enabled = edit_mesh
+        # Blender 5.2 no longer accepts the old KNIFE icon enum.  An invalid
+        # icon aborts Panel.draw here, hiding this row and every Toolkit
+        # section below it (including Live Surface / Quad Draw).
+        row.operator("formforge.multi_cut", text="Multi-Cut / Knife", icon="MOD_EDGESPLIT")
+        row.operator("formforge.bridge_options", text="Bridge", icon="AUTOMERGE_ON")
+
+        options = polygon.box()
+        options.label(text="Extrude / Bevel Parameters", icon="TOOL_SETTINGS")
+        row = options.row(align=True)
+        row.enabled = edit_mesh
+        row.operator("formforge.extrude_options", text="Extrude Options…")
+        row.operator("formforge.bevel_options", text="Bevel Options…")
+        row = options.row(align=True)
+        row.enabled = edit_mesh
+        row.operator("mesh.subdivide", text="Divisions")
+        row.operator("transform.shrink_fatten", text="Local Z / Normals")
+        row = options.row(align=True)
+        row.enabled = edit_mesh
+        row.operator("transform.resize", text="Taper")
+        row.operator("transform.rotate", text="Twist")
+        options.label(text="Extrude: Local XYZ, Offset, Divisions, Taper, Twist")
+        options.label(text="Bevel: Width Type, Segments, Profile, Normals")
+
+        row = polygon.row(align=True)
+        row.enabled = edit_mesh
+        row.menu("FORGE_MT_native_modeling_tools", text="All Interactive Tools")
+        row.operator("screen.redo_last", text="Adjust Last Operation", icon="PREFERENCES")
+        if not edit_mesh:
+            polygon.label(text="Enter Mesh Edit Mode to enable component tools", icon="INFO")
+
+        # Keep Live/Quad Draw visible in every component mode.  These controls
+        # previously lived inside the OBJECT-only branch, so entering Edit Mode
+        # made the complete section appear to have been removed.
+        retopo = layout.box()
+        retopo.label(text="Live Surface / Quad Draw", icon="MOD_SHRINKWRAP")
+        object_mesh = (
+            context.mode == "OBJECT"
+            and context.active_object is not None
+            and context.active_object.type == "MESH"
+        )
+        live = context.scene.formforge_live_surface
+        row = retopo.row(align=True)
+        make_live = row.row(align=True)
+        make_live.enabled = object_mesh
+        make_live.operator("formforge.make_live", text="Make Live", icon="SNAP_FACE")
+        if live:
+            row.operator("formforge.remove_live", text="Remove Live", icon="X")
+        quad_row = retopo.row(align=True)
+        quad_start = quad_row.row(align=True)
+        quad_start.enabled = context.mode == "OBJECT" and live is not None
+        quad_start.operator("formforge.quad_draw", text="Quad Draw", icon="MOD_SHRINKWRAP")
+        finish = quad_row.row(align=True)
+        finish.enabled = (
+            context.active_object is not None
+            and context.active_object.type == "MESH"
+            and context.active_object != live
+        )
+        finish.operator(
+            "formforge.quad_draw_separate_mesh",
+            text="Finish + Separate",
+            icon="UNLINKED",
+        )
+        if live:
+            retopo.label(text=f"Live: {live.name}", icon="SNAP_FACE")
+        elif context.mode != "OBJECT":
+            retopo.label(text="Return to Object Mode to choose a Live mesh", icon="INFO")
+        quad_options = retopo.box()
+        quad_options.label(text="Quad Draw Options", icon="TOOL_SETTINGS")
+        row = quad_options.row(align=True)
+        row.operator("formforge.quad_draw_clear_dots", text="Clear Dots", icon="X")
+        row.label(text="Backspace")
+        quad_options.prop(context.scene, "formforge_quad_auto_weld", text="Auto-weld")
+        row = quad_options.row()
+        row.enabled = context.scene.formforge_quad_auto_weld
+        row.prop(context.scene, "formforge_quad_weld_tolerance", text="Tolerance (px)")
+        quad_options.prop(context.scene, "formforge_quad_symmetry", text="Symmetry")
+        row = quad_options.row()
+        row.enabled = context.scene.formforge_quad_symmetry
+        row.prop(context.scene, "formforge_quad_symmetry_axis", text="Object Axis")
+        quad_options.prop(context.scene, "formforge_quad_soft_selection", text="Soft Selection (B)")
+        row = quad_options.row(align=True)
+        row.enabled = context.scene.formforge_quad_soft_selection
+        row.prop(context.scene, "formforge_quad_soft_radius", text="Falloff Rings")
+        row.prop(context.scene, "formforge_quad_relax_strength", text="Relax")
+        contour = quad_options.box()
+        contour.label(text="Stroke Retopology", icon="GREASEPENCIL")
+        contour.prop(context.scene, "formforge_quad_creation_mode", text="Mode")
+        mode = context.scene.formforge_quad_creation_mode
+        if mode == "STROKES":
+            row = contour.row(align=True)
+            row.prop(context.scene, "formforge_quad_strip_segments", text="Along")
+            row.prop(context.scene, "formforge_quad_strip_rows", text="Loops Between")
+            contour.prop(context.scene, "formforge_quad_border_detect_px", text="Border Detect (px)")
+        elif mode == "CONTOURS":
+            contour.prop(context.scene, "formforge_quad_contour_vertices", text="Vertices")
+            contour.prop(context.scene, "formforge_quad_auto_bridge_contours", text="Bridge Cuts")
+
+        if context.mode == "OBJECT":
+            help_box = layout.box()
+            help_box.label(text="Transform holds", icon="ORIENTATION_GIMBAL")
+            help_box.label(text="D Pivot  •  V Vertex  •  X Grid  •  C Curve/Edge")
+            layout.operator("formforge.freeze_transforms")
+            layout.operator("formforge.center_pivot")
+            layout.operator("formforge.maya_mirror", text="Mirror / Bisect + Merge…")
+            layout.operator("formforge.smooth_preview")
+            layout.operator("formforge.delete_history")
+        elif context.mode == "EDIT_MESH":
+            info = layout.box()
+            info.label(text="Native tools: drag in viewport", icon="INFO")
+            info.label(text="Settings appear in the tool header / sidebar")
+            multi = layout.box()
+            multi.label(text="Multi-Cut / Knife Options", icon="MOD_EDGESPLIT")
+            multi.prop(context.scene, "formforge_multicut_snap_step", text="Snap Step %")
+            multi.prop(context.scene, "formforge_multicut_force_cage", text="Force Cage + Smooth")
+            cut = multi.box()
+            cut.label(text="Cut / Insert Edge Loop Tool")
+            cut.prop(context.scene, "formforge_multicut_smoothing_angle", text="Smoothing Angle")
+            cut.prop(context.scene, "formforge_multicut_edge_flow", text="Edge Flow")
+            cut.prop(context.scene, "formforge_multicut_subdivisions", text="Subdivisions")
+            row = cut.row(align=True)
+            row.operator("formforge.multi_cut", text="Multi-Cut")
+            row.operator("formforge.multicut_loop", text="Insert Loop")
+            slice_box = multi.box()
+            slice_box.label(text="Slice Tool")
+            slice_box.prop(context.scene, "formforge_multicut_ignore_backfaces", text="Ignore Backfaces")
+            slice_box.prop(context.scene, "formforge_multicut_delete_faces", text="Delete Faces")
+            slice_box.prop(context.scene, "formforge_multicut_extract_faces", text="Extract Faces")
+            slice_box.prop(context.scene, "formforge_multicut_slice_plane", text="Slice Along Plane")
+            slice_box.operator("formforge.multicut_slice", text="Slice Selected Geometry")
+            shortcuts = multi.box()
+            shortcuts.label(text="Keyboard / Mouse Shortcuts")
+            shortcuts.label(text="Ctrl hover: Preview loop   Ctrl+LMB drag: Insert/slide")
+            shortcuts.label(text="Ctrl+Shift hover/LMB: Delete vertex, edge or face")
+            shortcuts.label(text="MMB: Tweak point   Del: Remove last point")
+            shortcuts.label(text="Shift+LMB: Midpoint/edge snap")
+            shortcuts.label(text="X: Grid   V: Points   Enter: Commit")
+            row = layout.row(align=True)
+            row.operator("formforge.multicut_loop", text="Edge Loop")
+            row.operator("formforge.multi_cut", text="Multi-Cut")
+            row = layout.row(align=True)
+            row.operator("formforge.bridge_options", text="Bridge Options…")
+            row.operator("formforge.inset_options", text="Inset Options…")
+            box = layout.box()
+            box.label(text="Components", icon="EDITMODE_HLT")
+            grid = box.grid_flow(columns=2, align=True)
+            grid.operator("mesh.subdivide", text="Add Divisions")
+            grid.operator("mesh.vert_connect_path", text="Connect")
+            grid.operator("mesh.split", text="Detach")
+            grid.operator("mesh.poke", text="Poke")
+            grid.operator("transform.edge_slide", text="Slide Edge")
+            grid.operator("mesh.vertices_smooth", text="Average")
+            grid.operator("mesh.remove_doubles", text="Merge by Distance")
+            grid.operator("formforge.merge_vertices", text="Merge Vertices")
+            grid.operator("mesh.dissolve_mode", text="Delete Edge/Vertex")
+            box = layout.box()
+            box.label(text="Normals", icon="NORMALS_FACE")
+            row = box.row(align=True)
+            row.operator("mesh.normals_make_consistent", text="Conform").inside = False
+            row.operator("formforge.mesh_display", text="Reverse").action = "REVERSE_NORMALS"
+            row = box.row(align=True)
+            row.operator("formforge.mesh_display", text="Harden").action = "HARDEN_EDGES"
+            row.operator("formforge.mesh_display", text="Soften").action = "SOFTEN_EDGES"
+            box = layout.box()
+            box.label(text="Loop and Ring Selection", icon="UV_EDGESEL")
+            row = box.row(align=True)
+            row.operator("formforge.select_topology_path", text="Edge Ring").path = "EDGE_RING"
+            row.operator("formforge.select_topology_path", text="Edge Loop").path = "EDGE_LOOP"
+            box.operator("formforge.select_topology_path", text="Face Loop / Ring Strip").path = "FACE_LOOP"
+
+
+class FORGE_PT_diagnostics(bpy.types.Panel):
+    bl_label = "Developer"
+    bl_idname = "FORGE_PT_diagnostics"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text=f"FormForge {ADDON_VERSION}")
+        layout.label(text=f"Blender {bpy.app.version_string}")
+        layout.operator("formforge.open_dev_log", icon="TEXT")
+        layout.operator("formforge.export_diagnostics", icon="EXPORT")
+        layout.operator("formforge.apply_maya_setup", icon="PREFERENCES")
+
+
+class FORGE_PT_camera_image_planes(bpy.types.Panel):
+    bl_label = "Camera Image Planes"
+    bl_idname = "FORGE_PT_camera_image_planes"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        camera = context.active_object if context.active_object and context.active_object.type == "CAMERA" else context.scene.camera
+        row = layout.row(align=True)
+        row.operator("formforge.camera_image_plane", text="Import Image…", icon="IMAGE_DATA")
+        row.operator("formforge.view_active_camera", text="Camera View", icon="CAMERA_DATA")
+        if not camera:
+            layout.label(text="No camera; one will be created on import", icon="INFO")
+            return
+        layout.label(text=f"Camera: {camera.name}", icon="CAMERA_DATA")
+        backgrounds = camera.data.background_images
+        layout.label(text=f"Image planes: {len(backgrounds)}")
+        if backgrounds:
+            background = backgrounds[-1]
+            box = layout.box()
+            box.label(text="Latest Image Plane")
+            box.prop(background, "image", text="Image")
+            box.prop(background, "alpha", text="Opacity")
+            box.prop(background, "display_depth", text="Depth")
+            box.prop(background, "frame_method", text="Fit")
+            box.prop(background, "scale", text="Scale")
+            box.prop(background, "offset", text="Offset")
+            row = layout.row(align=True)
+            row.operator("formforge.remove_camera_image_plane", text="Remove Latest", icon="X")
+            op = row.operator("formforge.remove_camera_image_plane", text="Remove All", icon="TRASH")
+            op.remove_all = True
+
+
+def draw_text_header(self, _context):
+    space = self.layout.context_pointer_set
+    _ = space
+    if getattr(bpy.context.space_data, "text", None) and bpy.context.space_data.text.name == LOG_TEXT_NAME:
+        self.layout.operator("formforge.restore_viewport", icon="VIEW3D")
+        self.layout.operator("formforge.export_diagnostics", icon="EXPORT")

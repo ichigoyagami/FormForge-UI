@@ -1,0 +1,42 @@
+class FORGE_OT_component_mode(bpy.types.Operator):
+    bl_idname = "formforge.component_mode"
+    bl_label = "Component Selection Mode"
+    bl_options = {"REGISTER"}
+
+    mode: EnumProperty(
+        items=(
+            ("OBJECT", "Object", "Object selection"),
+            ("VERT", "Vertex", "Vertex component selection"),
+            ("EDGE", "Edge", "Edge component selection"),
+            ("FACE", "Face", "Face component selection"),
+        ),
+        default="OBJECT",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def execute(self, context):
+        obj = context.active_object
+        if self.mode == "OBJECT":
+            if context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            return {"FINISHED"}
+        if not obj or obj.type != "MESH":
+            self.report({"WARNING"}, "Select a polygon mesh first")
+            return {"CANCELLED"}
+        if context.mode != "EDIT_MESH":
+            bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_mode(
+            type={"VERT": "VERT", "EDGE": "EDGE", "FACE": "FACE"}[self.mode],
+            use_extend=False,
+            use_expand=False,
+        )
+        # Maya's Camera Based Selection defaults off. In vertex/edge mode this
+        # means a marquee reaches back-facing and coincident components too.
+        if context.area and context.area.type == "VIEW_3D":
+            context.space_data.shading.show_xray = self.mode in {"VERT", "EDGE"}
+        log_event("INFO", "Component mode changed", mode=self.mode)
+        return {"FINISHED"}
+

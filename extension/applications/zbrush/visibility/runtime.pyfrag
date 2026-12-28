@@ -1,0 +1,746 @@
+def _zbrush_profile_active(context):
+    scene = getattr(context, "scene", None)
+    return (
+        scene is not None
+        and getattr(scene, "formforge_ui_profile", "MAYA") == "ZBRUSH"
+    )
+
+
+def _zbrush_viewport_context(context):
+    return (
+        _zbrush_profile_active(context)
+        and context.area is not None
+        and context.area.type == "VIEW_3D"
+        and context.region is not None
+        and context.region.type == "WINDOW"
+    )
+
+
+def _zbrush_cursor_hits_active_mesh(context, event):
+    """Return True when a viewport click lands on the editable sculpt object."""
+    obj = getattr(context, "active_object", None)
+    if obj is None or obj.type != "MESH":
+        return False
+    try:
+        from bpy_extras import view3d_utils
+
+        coord = (
+            event.mouse_x - context.region.x,
+            event.mouse_y - context.region.y,
+        )
+        origin = view3d_utils.region_2d_to_origin_3d(
+            context.region, context.region_data, coord
+        )
+        direction = view3d_utils.region_2d_to_vector_3d(
+            context.region, context.region_data, coord
+        )
+        inverse = obj.matrix_world.inverted()
+        local_origin = inverse @ origin
+        local_direction = (inverse.to_3x3() @ direction).normalized()
+        hit, _location, _normal, _index = obj.ray_cast(
+            local_origin, local_direction, distance=1.0e12
+        )
+        return bool(hit)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        # Never steal a possible sculpt stroke if hit testing is unavailable.
+        return True
+
+
+class FORGE_OT_zbrush_canvas_rotate(bpy.types.Operator):
+    """Rotate with LMB on empty canvas while preserving surface strokes."""
+
+    bl_idname = "formforge.zbrush_canvas_rotate"
+    bl_label = "ZBrush Canvas Rotate"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return _zbrush_viewport_context(context)
+
+    def invoke(self, context, event):
+        if event.ctrl or event.alt or event.shift:
+            return {"PASS_THROUGH"}
+        if _zbrush_cursor_hits_active_mesh(context, event):
+            return {"PASS_THROUGH"}
+        try:
+            return bpy.ops.view3d.rotate("INVOKE_DEFAULT")
+        except RuntimeError:
+            return {"PASS_THROUGH"}
+
+
+class FORGE_OT_zbrush_view_pan(bpy.types.Operator):
+    bl_idname = "formforge.zbrush_view_pan"
+    bl_label = "ZBrush View Pan"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return _zbrush_viewport_context(context)
+
+    def invoke(self, context, event):
+        if event.ctrl:  # Ctrl+Alt belongs to reverse Mask/sculpt strokes.
+            return {"PASS_THROUGH"}
+        try:
+            return bpy.ops.view3d.move("INVOKE_DEFAULT")
+        except RuntimeError:
+            return {"PASS_THROUGH"}
+
+
+class FORGE_OT_zbrush_view_zoom(bpy.types.Operator):
+    """Alt+LMB background drag zoom without stealing inverse sculpt strokes."""
+
+    bl_idname = "formforge.zbrush_view_zoom"
+    bl_label = "ZBrush View Zoom"
+    bl_options = {"INTERNAL", "BLOCKING"}
+
+    _last_mouse_x = 0
+    _last_mouse_y = 0
+
+    @classmethod
+    def poll(cls, context):
+        return _zbrush_viewport_context(context)
+
+    def invoke(self, context, event):
+        # Input priority is resolved at press time and remains fixed for the
+        # complete gesture.  Ctrl+Alt belongs to reverse Mask.  Alt+LMB that
+        # starts on the active mesh belongs to Blender's native inverse sculpt
+        # stroke.  Only a background start becomes FormForge view navigation.
+        if event.ctrl:
+            return {"PASS_THROUGH"}
+        if _zbrush_cursor_hits_active_mesh(context, event):
+            return {"PASS_THROUGH"}
+        if context.region_data is None:
+            return {"PASS_THROUGH"}
+        self._last_mouse_x = event.mouse_x
+        self._last_mouse_y = event.mouse_y
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type in {"ESC", "WINDOW_DEACTIVATE"}:
+            return {"CANCELLED"}
+        if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+            return {"FINISHED"}
+        if event.type == "MOUSEMOVE":
+            region_data = context.region_data
+            if region_data is None:
+                return {"CANCELLED"}
+            dx = event.mouse_x - self._last_mouse_x
+            dy = event.mouse_y - self._last_mouse_y
+            motion = dx if abs(dx) >= abs(dy) else dy
+            if motion:
+                region_data.view_distance = max(
+                    0.0001,
+                    min(
+                        1_000_000.0,
+                        region_data.view_distance * math.exp(-motion * 0.012),
+                    ),
+                )
+                self._last_mouse_x = event.mouse_x
+                self._last_mouse_y = event.mouse_y
+                context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        return {"RUNNING_MODAL"}
+
+
+class FORGE_OT_zbrush_reverse_mask_stroke(bpy.types.Operator):
+    """Start an unmask stroke before Blender evaluates the mouse event."""
+
+    bl_idname = "formforge.zbrush_reverse_mask_stroke"
+    bl_label = "ZBrush Reverse Mask Stroke"
+    bl_description = "Ctrl+Alt drag removes mask with Blender's native sculpt stroke"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _zbrush_viewport_context(context)
+            and context.mode == "SCULPT"
+            and _active_mesh(context) is not None
+        )
+
+    def invoke(self, context, event):
+        # This operator is deliberately bound at the head of the Sculpt
+        # keymap.  A passive modal listener can see LEFTMOUSE only after the
+        # native brush has already sampled its direction on some Blender
+        # builds.  Configure the complete operation synchronously instead.
+        if not (event.ctrl and event.alt):
+            return {"PASS_THROUGH"}
+        if not _zbrush_cursor_hits_active_mesh(context, event):
+            return {"PASS_THROUGH"}
+        if not _set_native_zbrush_tool("MASK", context, modifier_held=False):
+            self.report({"WARNING"}, "Native Mask brush is unavailable")
+            return {"CANCELLED"}
+
+        sculpt = getattr(context.tool_settings, "sculpt", None)
+        brush = getattr(sculpt, "brush", None) if sculpt else None
+        if brush is None or not hasattr(brush, "direction"):
+            self.report({"WARNING"}, "Active Mask brush has no direction control")
+            return {"CANCELLED"}
+        try:
+            # Absolute semantics: this gesture always removes mask.  Invoke
+            # the native stroke in NORMAL mode so Blender cannot apply Ctrl's
+            # own inversion a second time.
+            brush.direction = "SUBTRACT"
+            result = bpy.ops.sculpt.brush_stroke(
+                "INVOKE_DEFAULT",
+                mode="NORMAL",
+            )
+            log_event(
+                "INFO",
+                "ZBrush reverse mask stroke started",
+                direction="SUBTRACT",
+                stroke_mode="NORMAL",
+            )
+            return result
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            log_event(
+                "ERROR",
+                "ZBrush reverse mask stroke failed",
+                error=str(exc),
+            )
+            self.report({"ERROR"}, f"Reverse Mask stroke unavailable: {exc}")
+            return {"CANCELLED"}
+
+
+class FORGE_OT_zbrush_selection_stroke(bpy.types.Operator):
+    """Arm Select/Hide before Blender evaluates a Ctrl+Shift drag."""
+
+    bl_idname = "formforge.zbrush_selection_stroke"
+    bl_label = "ZBrush Selection Stroke"
+    bl_description = "Ctrl+Shift drag uses Blender's native sculpt visibility selection"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _zbrush_viewport_context(context)
+            and context.mode == "SCULPT"
+            and _active_mesh(context) is not None
+        )
+
+    def invoke(self, context, event):
+        if not (event.ctrl and event.shift) or event.alt:
+            return {"PASS_THROUGH"}
+        if not _zbrush_cursor_hits_active_mesh(context, event):
+            return {"PASS_THROUGH"}
+
+        # Arm the native tool synchronously on LEFTMOUSE PRESS. The persistent
+        # modifier listener can receive this event after Blender has already
+        # selected an operator for the drag. Passing through after activation
+        # gives the native tool the press, motion and release events.
+        tool_id = _set_native_zbrush_tool("SELECT_HIDE", context)
+        if not tool_id:
+            self.report({"WARNING"}, "Native Select/Hide tool is unavailable")
+            return {"CANCELLED"}
+        _set_zbrush_interaction_state(context, "SELECT_HIDE")
+        log_event(
+            "INFO",
+            "ZBrush selection stroke armed",
+            tool=tool_id,
+            modifiers="CTRL+SHIFT",
+        )
+        return {"PASS_THROUGH"}
+
+
+def _active_sculpt_tool_id(context):
+    try:
+        tool = context.workspace.tools.from_space_view3d_mode(
+            context.mode, create=False
+        )
+        return tool.idname if tool else ""
+    except (AttributeError, RuntimeError):
+        return ""
+
+
+def _set_zbrush_interaction_state(context, state):
+    scene = getattr(context, "scene", None)
+    if scene is not None and hasattr(scene, "formforge_zbrush_interaction_state"):
+        scene.formforge_zbrush_interaction_state = state
+
+
+def _set_sculpt_tool(tool_id, context=None):
+    """Select Blender's native Sculpt tool in the visible 3D viewport."""
+    context = context or bpy.context
+    window = getattr(context, "window", None)
+    screen = getattr(window, "screen", None) if window else None
+    area = getattr(context, "area", None)
+    if area is None or area.type != "VIEW_3D":
+        area = next(
+            (candidate for candidate in getattr(screen, "areas", ())
+             if candidate.type == "VIEW_3D"),
+            None,
+        )
+    region = next(
+        (candidate for candidate in getattr(area, "regions", ())
+         if candidate.type == "WINDOW"),
+        None,
+    ) if area else None
+    try:
+        if window and screen and area and region:
+            with context.temp_override(
+                window=window, screen=screen, area=area, region=region
+            ):
+                result = bpy.ops.wm.tool_set_by_id(name=tool_id)
+        else:
+            result = bpy.ops.wm.tool_set_by_id(name=tool_id)
+        return "FINISHED" in result
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+
+
+_ZBRUSH_NATIVE_BRUSH_ASSETS = {
+    "MASK": (
+        "brushes/essentials_brushes-mesh_sculpt.blend/Brush/Mask",
+        "brushes/essentials_brushes-mesh_sculpt.blend/Brush/Mask Hard",
+    ),
+    "SMOOTH": (
+        "brushes/essentials_brushes-mesh_sculpt.blend/Brush/Smooth",
+    ),
+}
+
+
+def _configure_mask_direction(context, modifier_held):
+    sculpt = getattr(context.tool_settings, "sculpt", None)
+    brush = getattr(sculpt, "brush", None) if sculpt else None
+    if brush is not None and hasattr(brush, "direction"):
+        try:
+            brush.direction = "SUBTRACT" if modifier_held else "ADD"
+        except (AttributeError, ReferenceError, TypeError):
+            pass
+
+
+def _activate_native_sculpt_brush(kind, context=None, modifier_held=False):
+    """Activate the same Essentials brush asset used by Blender's toolbar."""
+    context = context or bpy.context
+    if kind not in _ZBRUSH_NATIVE_BRUSH_ASSETS:
+        return ""
+    if not _set_sculpt_tool("builtin_brush.Paint", context):
+        return ""
+    for relative_id in _ZBRUSH_NATIVE_BRUSH_ASSETS[kind]:
+        try:
+            result = bpy.ops.brush.asset_activate(
+                asset_library_type="ESSENTIALS",
+                relative_asset_identifier=relative_id,
+            )
+            if "FINISHED" in result:
+                # Blender applies Ctrl as brush inversion. FormForge's Ctrl
+                # gesture means "lay down mask", so make the held-modifier
+                # Mask subtractive before Blender performs that inversion.
+                # Direct toolbar selection remains normally additive.
+                if kind == "MASK":
+                    _configure_mask_direction(context, modifier_held)
+                return relative_id
+        except (AttributeError, RuntimeError, TypeError):
+            continue
+    return ""
+
+
+_ZBRUSH_NATIVE_TOOL_CANDIDATES = {
+    # Tool identifiers changed as Blender moved sculpt brushes into assets.
+    # Resolve what the running Blender exposes instead of treating one
+    # version-specific identifier as part of FormForge's public behaviour.
+    "MASK": (
+        "builtin_brush.Mask",
+        "builtin_brush.mask",
+        "builtin.mask",
+    ),
+    "SELECT_HIDE": (
+        "builtin.box_hide",
+        "builtin.hide_box",
+    ),
+    "SMOOTH": (
+        "builtin_brush.Smooth",
+        "builtin_brush.smooth",
+        "builtin.smooth",
+    ),
+}
+
+
+def _set_native_zbrush_tool(kind, context=None, modifier_held=False):
+    context = context or bpy.context
+    asset = _activate_native_sculpt_brush(
+        kind, context, modifier_held=modifier_held
+    )
+    if asset:
+        log_event(
+            "INFO",
+            "Resolved native ZBrush brush asset",
+            kind=kind,
+            asset=asset,
+        )
+        return asset
+    for identifier in _ZBRUSH_NATIVE_TOOL_CANDIDATES[kind]:
+        if _set_sculpt_tool(identifier, context):
+            if kind == "MASK":
+                _configure_mask_direction(context, modifier_held)
+            log_event(
+                "INFO",
+                "Resolved native ZBrush interaction tool",
+                kind=kind,
+                tool=identifier,
+            )
+            return identifier
+    log_event(
+        "ERROR",
+        "Native ZBrush interaction tool unavailable",
+        kind=kind,
+        candidates=" | ".join(_ZBRUSH_NATIVE_TOOL_CANDIDATES[kind]),
+        blender=bpy.app.version_string,
+    )
+    return ""
+
+
+class FORGE_OT_zbrush_modifier_mode(bpy.types.Operator):
+    """ZBrush Ctrl mask / Ctrl+Shift visibility modifier controller."""
+
+    bl_idname = "formforge.zbrush_modifier_mode"
+    bl_label = "ZBrush Mask / Selection Modifier"
+    bl_description = "Hold Ctrl to mask; add Shift for ZBrush-style visibility selection"
+    bl_options = {"INTERNAL"}
+
+    _previous_tool = ""
+    _selection_active = False
+    _area = None
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _zbrush_profile_active(context)
+            and context.mode == "SCULPT"
+            and _active_mesh(context) is not None
+        )
+
+    def _activate_mask(self, context):
+        self._selection_active = False
+        return bool(
+            _set_native_zbrush_tool("MASK", context, modifier_held=True)
+        )
+
+    def _activate_selection(self, context):
+        # Blender's native Box Hide tool is the closest topology-aware
+        # equivalent to ZBrush Ctrl+Shift visibility selection.
+        self._selection_active = True
+        return bool(_set_native_zbrush_tool("SELECT_HIDE", context))
+
+    def invoke(self, context, event):
+        if not self.poll(context):
+            return {"PASS_THROUGH"}
+        self._previous_tool = _active_sculpt_tool_id(context)
+        self._area = context.area
+        if event.shift:
+            changed = self._activate_selection(context)
+        else:
+            changed = self._activate_mask(context)
+        if not changed:
+            self.report({"WARNING"}, "Required sculpt tool is unavailable")
+            return {"CANCELLED"}
+        context.window_manager.modal_handler_add(self)
+        if self._area:
+            self._area.tag_redraw()
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if not self.poll(context):
+            if self._previous_tool and context.mode == "SCULPT":
+                _set_sculpt_tool(self._previous_tool)
+            return {"CANCELLED"}
+        if event.type in {"ESC", "WINDOW_DEACTIVATE"}:
+            if self._previous_tool:
+                _set_sculpt_tool(self._previous_tool)
+            return {"CANCELLED"}
+        if event.type in {"LEFT_CTRL", "RIGHT_CTRL"} and event.value == "RELEASE":
+            if self._previous_tool:
+                _set_sculpt_tool(self._previous_tool)
+            if self._area:
+                self._area.tag_redraw()
+            return {"FINISHED"}
+        if event.type in {"LEFT_SHIFT", "RIGHT_SHIFT"}:
+            if event.value == "PRESS" and not self._selection_active:
+                self._activate_selection(context)
+            elif event.value == "RELEASE" and self._selection_active:
+                self._activate_mask(context)
+            if self._area:
+                self._area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        # Mouse and tablet events must reach Blender's active native sculpt
+        # tool while this modifier controller watches the keyboard.
+        return {"PASS_THROUGH"}
+
+    def cancel(self, _context):
+        if self._previous_tool:
+            _set_sculpt_tool(self._previous_tool)
+
+
+class FORGE_OT_zbrush_modifier_listener(bpy.types.Operator):
+    """Persistent viewport listener for ZBrush modifier-only interaction."""
+
+    bl_idname = "formforge.zbrush_modifier_listener"
+    bl_label = "ZBrush Brush Modifier Listener"
+    bl_options = {"INTERNAL"}
+
+    _previous_tool = ""
+    _active_mode = ""
+    _area = None
+    _direction_brush = None
+    _previous_direction = ""
+    _inverse_stroke_active = False
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.area is not None
+            and context.area.type == "VIEW_3D"
+            and _zbrush_profile_active(context)
+            and context.mode == "SCULPT"
+            and _active_mesh(context) is not None
+        )
+
+    def _restore_tool(self):
+        self._restore_direction()
+        if self._active_mode and self._previous_tool:
+            _set_sculpt_tool(self._previous_tool, bpy.context)
+        _set_zbrush_interaction_state(bpy.context, "BRUSH")
+        self._active_mode = ""
+        self._previous_tool = ""
+
+    def _restore_direction(self):
+        if self._direction_brush is not None and self._previous_direction:
+            try:
+                self._direction_brush.direction = self._previous_direction
+            except (AttributeError, ReferenceError, TypeError):
+                pass
+        self._direction_brush = None
+        self._previous_direction = ""
+        self._inverse_stroke_active = False
+
+    def _set_direction_inverted(self, context, enabled):
+        if not enabled:
+            self._restore_direction()
+            return
+        if self._direction_brush is not None:
+            return
+        sculpt = getattr(context.tool_settings, "sculpt", None)
+        brush = getattr(sculpt, "brush", None) if sculpt else None
+        direction = getattr(brush, "direction", "") if brush else ""
+        opposite = {"ADD": "SUBTRACT", "SUBTRACT": "ADD"}.get(direction)
+        if not opposite:
+            return
+        try:
+            brush.direction = opposite
+        except (AttributeError, ReferenceError, TypeError):
+            return
+        self._direction_brush = brush
+        self._previous_direction = direction
+        log_event(
+            "INFO",
+            "ZBrush brush direction reversed",
+            previous=direction,
+            active=opposite,
+        )
+
+    def _set_modifier_mode(self, context, mode):
+        if mode == self._active_mode:
+            return
+        if not self._active_mode:
+            self._previous_tool = _active_sculpt_tool_id(context)
+        tool_id = _set_native_zbrush_tool(
+            mode, context, modifier_held=(mode == "MASK")
+        )
+        if tool_id:
+            self._active_mode = mode
+            _set_zbrush_interaction_state(context, mode)
+            log_event("INFO", "ZBrush modifier mode changed", mode=mode)
+            if self._area:
+                self._area.tag_redraw()
+
+    def invoke(self, context, _event):
+        global _ZBRUSH_LISTENER_RUNNING
+        if _ZBRUSH_LISTENER_RUNNING:
+            return {"CANCELLED"}
+        _ZBRUSH_LISTENER_RUNNING = True
+        self._area = context.area
+        context.window_manager.modal_handler_add(self)
+        log_event("INFO", "ZBrush modifier listener started")
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        global _ZBRUSH_LISTENER_RUNNING
+        if not self.poll(context):
+            self._restore_tool()
+            _ZBRUSH_LISTENER_RUNNING = False
+            log_event("INFO", "ZBrush modifier listener stopped")
+            return {"FINISHED"}
+
+        # Read the complete modifier state on every viewport event. Blender
+        # does not reliably invoke addon keymaps for bare Ctrl/Shift events.
+        ctrl_down = bool(event.ctrl) or (
+            event.type in {"LEFT_CTRL", "RIGHT_CTRL"} and event.value == "PRESS"
+        )
+        shift_down = bool(event.shift) or (
+            event.type in {"LEFT_SHIFT", "RIGHT_SHIFT"} and event.value == "PRESS"
+        )
+        alt_down = bool(event.alt) or (
+            event.type in {"LEFT_ALT", "RIGHT_ALT"} and event.value == "PRESS"
+        )
+        inverse_stroke_press = (
+            event.type == "LEFTMOUSE"
+            and event.value == "PRESS"
+            and alt_down
+            and _zbrush_cursor_hits_active_mesh(context, event)
+        )
+
+        # Alt reverses Mask only for the lifetime of the mouse/tablet stroke.
+        # Do not continuously derive brush direction from modifier snapshots:
+        # Blender may emit alternating Alt states during one stroke, which
+        # previously caused repeated ADD/SUBTRACT toggles.  Restoring exactly
+        # on release also keeps the direction selected in the UI unchanged.
+        if (
+            event.type == "LEFTMOUSE"
+            and event.value == "RELEASE"
+            and self._inverse_stroke_active
+        ):
+            self._restore_direction()
+
+        if ctrl_down and shift_down:
+            self._restore_direction()
+            self._set_modifier_mode(context, "SELECT_HIDE")
+        elif ctrl_down:
+            if self._active_mode != "MASK" and not self._inverse_stroke_active:
+                self._restore_direction()
+            self._set_modifier_mode(context, "MASK")
+        elif shift_down:
+            self._restore_direction()
+            self._set_modifier_mode(context, "SMOOTH")
+        elif alt_down:
+            # Alt by itself belongs to ZBrush viewport navigation. Direction
+            # reversal is resolved below only when LMB starts on the mesh.
+            if self._active_mode and not inverse_stroke_press:
+                self._restore_tool()
+            if not inverse_stroke_press:
+                self._restore_direction()
+        else:
+            if not self._inverse_stroke_active:
+                self._restore_direction()
+            if self._active_mode:
+                self._restore_tool()
+                log_event("INFO", "ZBrush modifier mode released")
+                if self._area:
+                    self._area.tag_redraw()
+
+        if inverse_stroke_press:
+            tool_id = _active_sculpt_tool_id(context).lower()
+            if self._active_mode == "MASK" or "mask" in tool_id:
+                self._set_direction_inverted(context, True)
+                self._inverse_stroke_active = self._direction_brush is not None
+
+        # The active native Sculpt tool must continue receiving mouse/tablet
+        # events. This listener observes keyboard state only.
+        return {"PASS_THROUGH"}
+
+    def cancel(self, _context):
+        global _ZBRUSH_LISTENER_RUNNING
+        self._restore_tool()
+        _ZBRUSH_LISTENER_RUNNING = False
+
+
+def _ensure_zbrush_modifier_listener():
+    """Start the listener in a valid ZBrush Sculpt viewport when required."""
+    if bpy.app.background:
+        return None
+    if _ZBRUSH_LISTENER_RUNNING:
+        return 0.25
+    context = bpy.context
+    scene = getattr(context, "scene", None)
+    if (
+        scene is None
+        or getattr(scene, "formforge_ui_profile", "MAYA") != "ZBRUSH"
+        or context.mode != "SCULPT"
+    ):
+        return 0.25
+    window = context.window
+    screen = getattr(window, "screen", None) if window else None
+    if not window or not screen:
+        return 0.25
+    for area in screen.areas:
+        if area.type != "VIEW_3D":
+            continue
+        region = next((item for item in area.regions if item.type == "WINDOW"), None)
+        if region is None:
+            continue
+        try:
+            with context.temp_override(
+                window=window, screen=screen, area=area, region=region
+            ):
+                bpy.ops.formforge.zbrush_modifier_listener("INVOKE_DEFAULT")
+        except RuntimeError as exc:
+            log_event(
+                "WARNING", "ZBrush modifier listener could not start", error=str(exc)
+            )
+        break
+    return 0.25
+
+
+class FORGE_OT_zbrush_interaction_mode(bpy.types.Operator):
+    """Explicit fallback for tablets/keymaps that do not emit modifier-only events."""
+
+    bl_idname = "formforge.zbrush_interaction_mode"
+    bl_label = "ZBrush Interaction Mode"
+    bl_description = "Choose the active ZBrush-style Mask or Select/Hide tool"
+    bl_options = {"REGISTER"}
+
+    mode: EnumProperty(items=(
+        ("MASK", "Mask", "Paint a mask; Ctrl+Alt uses the native inverse stroke"),
+        ("SELECT_HIDE", "Select/Hide", "Drag a box to hide sculpt geometry"),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _zbrush_profile_active(context)
+            and context.mode == "SCULPT"
+            and _active_mesh(context) is not None
+        )
+
+    def execute(self, _context):
+        if not _set_native_zbrush_tool(self.mode, _context):
+            self.report({"ERROR"}, "Required native Sculpt tool is unavailable")
+            return {"CANCELLED"}
+        _set_zbrush_interaction_state(_context, self.mode)
+        return {"FINISHED"}
+
+
+class FORGE_OT_zbrush_visibility(bpy.types.Operator):
+    bl_idname = "formforge.zbrush_visibility"
+    bl_label = "ZBrush Visibility"
+    bl_description = "Hide, reveal, isolate, or invert visible sculpt regions"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(items=(
+        ("HIDE_ACTIVE", "Hide Active", "Hide the active Face Set"),
+        ("SHOW_ACTIVE", "Show Active", "Isolate the active Face Set"),
+        ("INVERT", "Invert", "Invert sculpt visibility"),
+        ("SHOW_ALL", "Show All", "Reveal the complete active SubTool"),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _zbrush_profile_active(context)
+            and context.mode == "SCULPT"
+            and _active_mesh(context) is not None
+        )
+
+    def execute(self, _context):
+        mode = {
+            "HIDE_ACTIVE": "HIDE_ACTIVE",
+            "SHOW_ACTIVE": "SHOW_ACTIVE",
+            "INVERT": "INVERT",
+            "SHOW_ALL": "SHOW_ALL",
+        }[self.action]
+        try:
+            bpy.ops.sculpt.face_set_change_visibility(mode=mode)
+        except (RuntimeError, TypeError) as exc:
+            self.report({"ERROR"}, f"Visibility action unavailable: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}

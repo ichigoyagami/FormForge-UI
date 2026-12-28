@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "formforge_maya_ui"
+name = "FormForge Studio - Multi-DCC Workflow"
+tagline = "Complete Maya workflow, native Maya Scene IO, and isolated ZBrush tools"
+type = "add-on"
+tags = ["3D View", "Modeling", "User Interface"]
+version = "0.95.0"
+blender_version_min = "5.2.0"
+blender_version_max = "5.4.0"
+maintainer = "FormForge Studio contributors; Maya Workflow Kit by 5hyuns (ohnsk) and contributors"
+license = ["SPDX:GPL-3.0-or-later", "SPDX:CC0-1.0"]
+
+[permissions]
+files = "Developer logs, diagnostics, Maya scenes, temporary conversion files, shelves, and project folders"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", ".*"]

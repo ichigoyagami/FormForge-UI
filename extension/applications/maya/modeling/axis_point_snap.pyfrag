@@ -1,0 +1,175 @@
+"""Integrated Maya-style V + MMB axis-aware point snapping."""
+
+from __future__ import annotations
+
+import bpy
+import bmesh
+from bpy_extras import view3d_utils
+from mathutils import Vector
+
+
+_AXIS_LENGTH_PX = 82.0
+_AXIS_HIT_PX = 18.0
+_CENTER_HIT_PX = 14.0
+
+
+def _maya_profile(context):
+    scene = getattr(context, "scene", None)
+    return getattr(scene, "formforge_ui_profile", "MAYA") == "MAYA"
+
+
+def _pivot_world(context):
+    obj = context.active_object
+    if obj is None:
+        return None
+    if context.mode == "EDIT_MESH" and obj.type == "MESH":
+        bm = bmesh.from_edit_mesh(obj.data)
+        selected = [vert.co for vert in bm.verts if vert.select and not vert.hide]
+        if selected:
+            local = sum(selected, Vector()) / len(selected)
+            return obj.matrix_world @ local
+    selected_objects = [item for item in context.selected_objects if item.visible_get()]
+    if selected_objects:
+        return sum((item.matrix_world.translation for item in selected_objects), Vector()) / len(selected_objects)
+    return obj.matrix_world.translation.copy()
+
+
+def _orientation_axes(context):
+    slot = context.scene.transform_orientation_slots[0]
+    orientation = slot.type
+    obj = context.active_object
+    if orientation in {"LOCAL", "GIMBAL", "NORMAL"} and obj is not None:
+        rotation = obj.matrix_world.to_3x3().normalized()
+        return orientation, tuple((rotation @ axis).normalized() for axis in (
+            Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)),
+        ))
+    if orientation == "VIEW":
+        rotation = context.region_data.view_matrix.inverted().to_3x3().normalized()
+        return orientation, tuple((rotation @ axis).normalized() for axis in (
+            Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)),
+        ))
+    # Custom orientations cannot be queried consistently from the public API;
+    # GLOBAL is a deterministic fallback and matches Maya's default Move mode.
+    return "GLOBAL", (Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1)))
+
+
+def _distance_to_segment(point, start, end):
+    segment = end - start
+    length_sq = segment.length_squared
+    if length_sq < 1.0e-8:
+        return (point - start).length
+    factor = max(0.0, min(1.0, (point - start).dot(segment) / length_sq))
+    return (point - (start + factor * segment)).length
+
+
+def _axis_under_mouse(context, event):
+    pivot = _pivot_world(context)
+    if pivot is None or context.region_data is None:
+        return None
+    origin_2d = view3d_utils.location_3d_to_region_2d(context.region, context.region_data, pivot)
+    if origin_2d is None:
+        return None
+    mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+    if (mouse - origin_2d).length <= _CENTER_HIT_PX:
+        return "CENTER"
+
+    _orientation, axes = _orientation_axes(context)
+    candidates = []
+    view_distance = max((pivot - context.region_data.view_matrix.inverted().translation).length, 0.01)
+    world_length = view_distance * 0.16
+    for index, axis in enumerate(axes):
+        endpoint = view3d_utils.location_3d_to_region_2d(
+            context.region, context.region_data, pivot + axis * world_length
+        )
+        if endpoint is None or (endpoint - origin_2d).length < 2.0:
+            continue
+        endpoint = origin_2d + (endpoint - origin_2d).normalized() * _AXIS_LENGTH_PX
+        candidates.append((_distance_to_segment(mouse, origin_2d, endpoint), index))
+    if not candidates:
+        return None
+    distance, index = min(candidates)
+    return index if distance <= _AXIS_HIT_PX else None
+
+
+class FORGE_OT_maya_axis_point_snap(bpy.types.Operator):
+    bl_idname = "formforge.maya_axis_point_snap"
+    bl_label = "Maya Axis Point Snap"
+    bl_description = "Hold V and middle-drag a Move axis to point-snap only along that axis"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _maya_profile(context)
+            and context.area is not None
+            and context.area.type == "VIEW_3D"
+            and context.active_object is not None
+            and context.mode in {"OBJECT", "EDIT_MESH"}
+        )
+
+    def _restore(self, context):
+        settings = context.scene.tool_settings
+        for name, value in self._previous.items():
+            try:
+                setattr(settings, name, value)
+            except (AttributeError, TypeError):
+                pass
+        if context.area:
+            context.area.header_text_set(None)
+
+    def invoke(self, context, _event):
+        settings = context.scene.tool_settings
+        self._previous = {
+            "use_snap": settings.use_snap,
+            "snap_elements": set(settings.snap_elements),
+            "snap_target": settings.snap_target,
+            "use_snap_align_rotation": settings.use_snap_align_rotation,
+        }
+        settings.use_snap = True
+        settings.snap_elements = {"VERTEX"}
+        settings.snap_target = "CLOSEST"
+        settings.use_snap_align_rotation = False
+        context.area.header_text_set(
+            "V Point Snap: MMB-drag an X/Y/Z arrow to lock it; MMB-drag the centre for free movement"
+        )
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if not _maya_profile(context):
+            self._restore(context)
+            return {"CANCELLED"}
+        if event.type == "V" and event.value == "RELEASE":
+            self._restore(context)
+            return {"FINISHED"}
+        if event.type == "ESC" and event.value == "PRESS":
+            self._restore(context)
+            return {"CANCELLED"}
+        if event.type == "MIDDLEMOUSE" and event.value == "PRESS":
+            axis = _axis_under_mouse(context, event)
+            if axis is None:
+                self.report({"INFO"}, "Place the cursor over a Move axis or its centre")
+                return {"RUNNING_MODAL"}
+            if axis == "CENTER":
+                constraint = (False, False, False)
+                axis_name = "free"
+            else:
+                constraint = tuple(index == axis for index in range(3))
+                axis_name = "XYZ"[axis]
+            orientation, _axes = _orientation_axes(context)
+            context.area.header_text_set(f"V Point Snap: {axis_name} movement")
+            try:
+                bpy.ops.transform.translate(
+                    "INVOKE_DEFAULT",
+                    constraint_axis=constraint,
+                    orient_type=orientation,
+                    release_confirm=True,
+                )
+            except RuntimeError as exc:
+                self.report({"WARNING"}, f"Point snap could not start: {exc}")
+            return {"RUNNING_MODAL"}
+        return {"PASS_THROUGH"}
+
+    def cancel(self, context):
+        self._restore(context)
+

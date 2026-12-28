@@ -1,0 +1,363 @@
+"""Maya-style pivot/gizmo editing and scene-wide component snapping.
+
+This drawer owns D only while the Maya profile is active.  LMB drags the
+gizmo axes move the pivot; LMB on geometry snaps and aligns; MMB snaps without
+changing orientation.  Object origin, 3D Cursor and transform gizmo share one
+authoritative transform in Object and Edit mode.
+"""
+
+
+_PIVOT_VERTEX_HIT_PX = 14.0
+_PIVOT_EDGE_HIT_PX = 11.0
+
+
+def _pivot_distance_to_segment_2d(point, start, end):
+    segment = end - start
+    length_squared = segment.length_squared
+    if length_squared <= 1.0e-8:
+        return (point - start).length
+    factor = max(0.0, min(1.0, (point - start).dot(segment) / length_squared))
+    return (point - (start + segment * factor)).length
+
+
+def _pivot_target_object(context):
+    obj = context.edit_object if context.mode == "EDIT_MESH" else context.active_object
+    return obj if obj is not None and obj.type == "MESH" else None
+
+
+def _pivot_mesh_data(obj, context):
+    """Yield world vertices, indexed edges and faces for visible mesh objects."""
+    matrix = obj.matrix_world
+    if obj == context.edit_object and context.mode == "EDIT_MESH":
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
+        verts = [matrix @ vert.co for vert in bm.verts]
+        edges = [(edge.verts[0].index, edge.verts[1].index) for edge in bm.edges if not edge.hide]
+        faces = [[vert.index for vert in face.verts] for face in bm.faces if not face.hide]
+        return verts, edges, faces
+    mesh = obj.data
+    verts = [matrix @ vert.co for vert in mesh.vertices]
+    edges = [(edge.vertices[0], edge.vertices[1]) for edge in mesh.edges]
+    faces = [list(poly.vertices) for poly in mesh.polygons]
+    return verts, edges, faces
+
+
+def _pivot_scene_snap_point(context, event):
+    """Resolve a vertex, edge or face on the front-most visible polygon.
+
+    Ray casting establishes visibility first.  This prevents projected vertices
+    or edges on the back of an object (or on an occluded object) from stealing
+    the snap.  Within the visible polygon, a close vertex wins, then a close
+    edge, otherwise the exact surface hit is used.
+    """
+    if context.region_data is None:
+        return None, None, None
+    mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+    ray_origin = view3d_utils.region_2d_to_origin_3d(context.region, context.region_data, mouse)
+    ray_direction = view3d_utils.region_2d_to_vector_3d(context.region, context.region_data, mouse)
+    best_face = None
+    depsgraph = context.evaluated_depsgraph_get()
+
+    for obj in context.visible_objects:
+        if obj.type != "MESH" or obj.hide_get():
+            continue
+        # evaluated ray_cast includes modifiers and gives the exact surface point.
+        evaluated = obj.evaluated_get(depsgraph)
+        inverse = evaluated.matrix_world.inverted_safe()
+        local_origin = inverse @ ray_origin
+        local_direction = (inverse.to_3x3() @ ray_direction).normalized()
+        hit, location, _normal, face_index = evaluated.ray_cast(local_origin, local_direction)
+        if hit:
+            world = evaluated.matrix_world @ location
+            depth = (world - ray_origin).dot(ray_direction)
+            if depth >= 0.0 and (best_face is None or depth < best_face[0]):
+                best_face = (depth, world, obj.name, evaluated, face_index)
+
+    if best_face is not None:
+        _depth, surface, object_name, evaluated, face_index = best_face
+        mesh = evaluated.data
+        if 0 <= face_index < len(mesh.polygons):
+            polygon = mesh.polygons[face_index]
+            world_vertices = [
+                evaluated.matrix_world @ mesh.vertices[index].co
+                for index in polygon.vertices
+            ]
+            best_vertex = None
+            for world in world_vertices:
+                screen = view3d_utils.location_3d_to_region_2d(
+                    context.region, context.region_data, world
+                )
+                if screen is None:
+                    continue
+                distance = (screen - mouse).length
+                if distance <= _PIVOT_VERTEX_HIT_PX and (
+                    best_vertex is None or distance < best_vertex[0]
+                ):
+                    best_vertex = (distance, world.copy())
+            if best_vertex is not None:
+                normal = (evaluated.matrix_world.to_3x3() @ polygon.normal).normalized()
+                return best_vertex[1], f"vertex on {object_name}", _pivot_frame(normal)
+
+            best_edge = None
+            count = len(world_vertices)
+            for index, start_world in enumerate(world_vertices):
+                end_world = world_vertices[(index + 1) % count]
+                start = view3d_utils.location_3d_to_region_2d(
+                    context.region, context.region_data, start_world
+                )
+                end = view3d_utils.location_3d_to_region_2d(
+                    context.region, context.region_data, end_world
+                )
+                if start is None or end is None:
+                    continue
+                segment = end - start
+                length_squared = segment.length_squared
+                factor = 0.0 if length_squared <= 1.0e-8 else max(
+                    0.0, min(1.0, (mouse - start).dot(segment) / length_squared)
+                )
+                distance = (mouse - (start + segment * factor)).length
+                if distance <= _PIVOT_EDGE_HIT_PX and (
+                    best_edge is None or distance < best_edge[0]
+                ):
+                    world = start_world.lerp(end_world, factor)
+                    best_edge = (distance, world, (end_world - start_world).normalized())
+            if best_edge is not None:
+                normal = (evaluated.matrix_world.to_3x3() @ polygon.normal).normalized()
+                return best_edge[1], f"edge on {object_name}", _pivot_frame(normal, best_edge[2])
+
+        normal = (evaluated.matrix_world.to_3x3() @ mesh.polygons[face_index].normal).normalized()
+        return surface, f"face on {object_name}", _pivot_frame(normal)
+    return None, None, None
+
+
+def _pivot_frame(normal, tangent=None):
+    """Return a stable Maya-like frame: Z follows surface normal, X follows edge/view."""
+    z_axis = normal.normalized()
+    x_axis = tangent.normalized() if tangent is not None else z_axis.cross(Vector((0.0, 1.0, 0.0)))
+    if x_axis.length_squared < 1.0e-8:
+        x_axis = z_axis.cross(Vector((1.0, 0.0, 0.0)))
+    x_axis.normalize()
+    y_axis = z_axis.cross(x_axis).normalized()
+    x_axis = y_axis.cross(z_axis).normalized()
+    return Matrix((x_axis, y_axis, z_axis)).transposed()
+
+
+def _set_pivot_world_preserve_geometry(context, obj, world_point, orientation=None):
+    """Move only obj's origin; preserve geometry, mode, selection and cursor."""
+    was_edit = context.mode == "EDIT_MESH"
+    selected = list(context.selected_objects)
+    active = context.view_layer.objects.active
+    try:
+        if was_edit:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for selected_obj in context.selected_objects:
+            selected_obj.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        context.scene.cursor.location = world_point
+        if orientation is not None:
+            context.scene.cursor.rotation_euler = orientation.to_euler()
+        bpy.ops.object.origin_set(type="ORIGIN_CURSOR", center="MEDIAN")
+        return True
+    except RuntimeError as exc:
+        log_event("ERROR", "Maya pivot move failed", error=str(exc))
+        return False
+    finally:
+        # Do not restore the old cursor: Edit Mode uses the 3D Cursor as its
+        # persistent custom pivot, so restoring it would separate the gizmo
+        # from the object origin we just moved.
+        context.scene.cursor.location = world_point
+        if orientation is not None:
+            context.scene.cursor.rotation_euler = orientation.to_euler()
+        for selected_obj in context.selected_objects:
+            selected_obj.select_set(False)
+        for selected_obj in selected:
+            if selected_obj.name in context.view_layer.objects:
+                selected_obj.select_set(True)
+        if active and active.name in context.view_layer.objects:
+            context.view_layer.objects.active = active
+        if was_edit and obj.mode != "EDIT":
+            context.view_layer.objects.active = obj
+            obj.select_set(True)
+            try:
+                bpy.ops.object.mode_set(mode="EDIT")
+            except RuntimeError:
+                pass
+
+
+def _pivot_free_point(context, event, anchor):
+    mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+    origin = view3d_utils.region_2d_to_origin_3d(context.region, context.region_data, mouse)
+    direction = view3d_utils.region_2d_to_vector_3d(context.region, context.region_data, mouse)
+    normal = context.region_data.view_rotation @ Vector((0.0, 0.0, 1.0))
+    denominator = direction.dot(normal)
+    if abs(denominator) < 1.0e-8:
+        return anchor
+    return origin + direction * ((anchor - origin).dot(normal) / denominator)
+
+
+def _pivot_axis_hit(context, event, pivot, orientation):
+    """Return the closest visible pivot-gizmo axis under the pointer."""
+    mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+    center = view3d_utils.location_3d_to_region_2d(context.region, context.region_data, pivot)
+    if center is None:
+        return None
+    view_origin = context.region_data.view_matrix.inverted().translation
+    scale = max((pivot - view_origin).length * 0.14, 0.05)
+    best = None
+    for index in range(3):
+        axis = (orientation @ Vector((index == 0, index == 1, index == 2))).normalized()
+        tip = view3d_utils.location_3d_to_region_2d(context.region, context.region_data, pivot + axis * scale)
+        if tip is None:
+            continue
+        distance = _pivot_distance_to_segment_2d(mouse, center, tip)
+        if distance <= 12.0 and (best is None or distance < best[0]):
+            best = (distance, axis)
+    return best[1] if best else None
+
+
+def _pivot_axis_point(context, event, anchor, axis):
+    """Closest point on the chosen gizmo axis to the current view ray."""
+    mouse = Vector((event.mouse_region_x, event.mouse_region_y))
+    ray_o = view3d_utils.region_2d_to_origin_3d(context.region, context.region_data, mouse)
+    ray_d = view3d_utils.region_2d_to_vector_3d(context.region, context.region_data, mouse).normalized()
+    cross = axis.cross(ray_d)
+    denom = cross.length_squared
+    if denom < 1.0e-10:
+        return anchor
+    amount = ((ray_o - anchor).cross(ray_d)).dot(cross) / denom
+    return anchor + axis * amount
+
+
+class FORGE_OT_maya_component_pivot(bpy.types.Operator):
+    bl_idname = "formforge.maya_component_pivot"
+    bl_label = "Maya Edit Pivot"
+    bl_description = "D: edit pivot gizmo; LMB axis-drag/align; MMB position snap"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _ui_profile(context) == "MAYA"
+            and context.area is not None
+            and context.area.type == "VIEW_3D"
+            and context.mode in {"OBJECT", "EDIT_MESH"}
+            and _pivot_target_object(context) is not None
+        )
+
+    def invoke(self, context, event):
+        # Blender owns the object origin in Object Mode.  Its Edit Mesh gizmo
+        # is selection-driven and can ignore an origin change until Edit Mode
+        # is left, which made the pivot and gizmo appear to separate.  Keep the
+        # proven Object Mode pivot path authoritative: when D starts from
+        # component mode, bridge to Object Mode for this modal session and
+        # return to Edit Mesh when the session ends.  Blender preserves the
+        # component selection and mesh-select mode across this round trip.
+        self.return_to_edit_mesh = context.mode == "EDIT_MESH"
+        self.edit_object = context.edit_object if self.return_to_edit_mesh else None
+        if self.return_to_edit_mesh:
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except RuntimeError as exc:
+                self.report({"ERROR"}, "Could not enter pivot-edit bridge mode")
+                log_event("ERROR", "Maya pivot bridge failed", error=str(exc))
+                return {"CANCELLED"}
+        self.activation_key = event.type
+        self.seen_release = False
+        self.drag_mode = None
+        self.target = _pivot_target_object(context)
+        self.anchor = self.target.matrix_world.translation.copy()
+        self.original_anchor = self.anchor.copy()
+        self.original_cursor = context.scene.cursor.location.copy()
+        self.original_cursor_rotation = context.scene.cursor.rotation_euler.copy()
+        self.original_pivot_mode = context.scene.tool_settings.transform_pivot_point
+        self.original_orientation = context.scene.transform_orientation_slots[0].type
+        self.orientation = self.target.matrix_world.to_3x3().normalized()
+        context.scene.cursor.location = self.anchor
+        context.scene.cursor.rotation_euler = self.orientation.to_euler()
+        context.scene.tool_settings.transform_pivot_point = "CURSOR"
+        context.scene.transform_orientation_slots[0].type = "CURSOR"
+        try:
+            bpy.ops.wm.tool_set_by_id(name="builtin.move")
+        except RuntimeError:
+            pass
+        context.area.header_text_set(
+            "Edit Pivot Gizmo: LMB axis drag or geometry align | MMB position-only snap | D/Enter finish"
+        )
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def _finish(self, context):
+        if (
+            getattr(self, "return_to_edit_mesh", False)
+            and self.edit_object is not None
+            and self.edit_object.name in context.view_layer.objects
+            and self.edit_object.mode != "EDIT"
+        ):
+            try:
+                context.view_layer.objects.active = self.edit_object
+                self.edit_object.select_set(True)
+                bpy.ops.object.mode_set(mode="EDIT")
+            except RuntimeError as exc:
+                log_event("ERROR", "Maya pivot return to Edit Mesh failed", error=str(exc))
+        if context.area:
+            context.area.header_text_set(None)
+            context.area.tag_redraw()
+        return {"FINISHED"}
+
+    def modal(self, context, event):
+        if _ui_profile(context) != "MAYA":
+            return self._finish(context)
+        if event.type == self.activation_key:
+            if event.value == "RELEASE":
+                self.seen_release = True
+                return {"RUNNING_MODAL"}
+            if event.value == "PRESS" and self.seen_release:
+                return self._finish(context)
+        if event.type == "ESC" and event.value == "PRESS":
+            _set_pivot_world_preserve_geometry(context, self.target, self.original_anchor)
+            context.scene.cursor.location = self.original_cursor
+            context.scene.cursor.rotation_euler = self.original_cursor_rotation
+            context.scene.tool_settings.transform_pivot_point = self.original_pivot_mode
+            context.scene.transform_orientation_slots[0].type = self.original_orientation
+            return self._finish(context)
+        if event.type in {"RET", "NUMPAD_ENTER"} and event.value == "PRESS":
+            return self._finish(context)
+        # Maya navigation must win over pivot manipulation. Only an unmodified
+        # middle button is the pivot-to-face gesture.
+        if event.alt or event.ctrl or event.shift:
+            return {"PASS_THROUGH"}
+        if event.type in {"LEFTMOUSE", "MIDDLEMOUSE"}:
+            if event.value == "PRESS":
+                if event.type == "MIDDLEMOUSE":
+                    self.drag_mode = "SNAP_ONLY"
+                else:
+                    self.drag_axis = _pivot_axis_hit(context, event, self.anchor, self.orientation)
+                    self.drag_mode = "AXIS" if self.drag_axis is not None else "ALIGN"
+            elif event.value == "RELEASE":
+                self.drag_mode = None
+                return {"RUNNING_MODAL"}
+        if self.drag_mode and (event.type == "MOUSEMOVE" or event.value == "PRESS"):
+            orientation = None
+            if self.drag_mode in {"SNAP_ONLY", "ALIGN"}:
+                point, label, hit_orientation = _pivot_scene_snap_point(context, event)
+                if self.drag_mode == "ALIGN":
+                    orientation = hit_orientation
+            elif self.drag_mode == "AXIS":
+                point = _pivot_axis_point(context, event, self.anchor, self.drag_axis)
+                label = "gizmo axis"
+            else:
+                point = _pivot_free_point(context, event, self.anchor)
+                label = "free position"
+            if point is not None and _set_pivot_world_preserve_geometry(context, self.target, point, orientation):
+                self.anchor = point.copy()
+                if orientation is not None:
+                    self.orientation = orientation
+                if label:
+                    context.area.header_text_set(f"Pivot/Gizmo: {label} | LMB axis/align | MMB snap only | D finish")
+            return {"RUNNING_MODAL"}
+        # Navigation remains available until an actual pivot drag starts.
+        return {"PASS_THROUGH"}
+
+    def cancel(self, context):
+        self._finish(context)

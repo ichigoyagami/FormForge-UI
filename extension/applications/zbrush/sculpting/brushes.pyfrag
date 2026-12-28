@@ -1,0 +1,203 @@
+class FORGE_OT_sculpt_enter(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_enter"
+    bl_label = "Enter FormForge Sculpt"
+    bl_description = "Enter Blender's native Sculpt mode with FormForge controls"
+    bl_options = {"REGISTER", "UNDO"}
+
+    create_sphere: bpy.props.BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        if self.create_sphere:
+            if context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=5)
+            context.active_object.name = "Sculpt"
+        obj = _active_mesh(context)
+        if not obj:
+            self.report({"ERROR"}, "Select a mesh, or use New Sculpt Sphere")
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.ops.object.mode_set(mode="SCULPT")
+        try:
+            bpy.ops.wm.tool_set_by_id(name="builtin_brush.Draw")
+        except RuntimeError:
+            pass
+        self.report({"INFO"}, "FormForge Sculpt ready")
+        return {"FINISHED"}
+
+
+class FORGE_OT_sculpt_brush(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_brush"
+    bl_label = "Activate Sculpt Brush"
+    bl_options = {"REGISTER"}
+
+    tool: EnumProperty(
+        items=tuple((identifier, label, description) for identifier, label, description in BRUSH_TOOLS)
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "SCULPT" and _active_mesh(context)
+
+    def execute(self, _context):
+        try:
+            bpy.ops.wm.tool_set_by_id(name=self.tool)
+        except RuntimeError as exc:
+            self.report({"ERROR"}, f"Brush is unavailable in this Blender build: {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FORGE_OT_sculpt_mask(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_mask"
+    bl_label = "Sculpt Mask Action"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(items=(
+        ("CLEAR", "Clear", ""),
+        ("INVERT", "Invert", ""),
+        ("FILL", "Fill", ""),
+        ("SMOOTH", "Soften", ""),
+        ("SHARPEN", "Sharpen", ""),
+        ("GROW", "Grow", ""),
+        ("SHRINK", "Shrink", ""),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "SCULPT" and _active_mesh(context)
+
+    def execute(self, _context):
+        try:
+            if self.action in {"CLEAR", "INVERT", "FILL"}:
+                bpy.ops.paint.mask_flood_fill(mode=self.action)
+            else:
+                filter_type = {
+                    "SMOOTH": "SMOOTH",
+                    "SHARPEN": "SHARPEN",
+                    "GROW": "GROW",
+                    "SHRINK": "SHRINK",
+                }[self.action]
+                bpy.ops.sculpt.mask_filter(filter_type=filter_type)
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FORGE_OT_sculpt_face_set(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_face_set"
+    bl_label = "Face Set Action"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(items=(
+        ("MASKED", "From Mask", ""),
+        ("VISIBLE", "From Visible", ""),
+        ("LOOSE", "From Loose Parts", ""),
+        ("MATERIALS", "From Materials", ""),
+        ("SHOW_ALL", "Show All", ""),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "SCULPT" and _active_mesh(context)
+
+    def execute(self, _context):
+        try:
+            if self.action == "SHOW_ALL":
+                bpy.ops.sculpt.face_set_change_visibility(mode="SHOW_ALL")
+            else:
+                mode = {
+                    "MASKED": "MASKED",
+                    "VISIBLE": "VISIBLE",
+                    "LOOSE": "LOOSE_PARTS",
+                    "MATERIALS": "MATERIALS",
+                }[self.action]
+                bpy.ops.sculpt.face_sets_init(mode=mode)
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FORGE_OT_sculpt_dyntopo(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_dyntopo"
+    bl_label = "Toggle Dynamic Topology"
+    bl_description = "Toggle Blender Dyntopo; incompatible mesh data may be discarded"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "SCULPT" and _active_mesh(context)
+
+    def execute(self, _context):
+        try:
+            bpy.ops.sculpt.dynamic_topology_toggle()
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FORGE_OT_sculpt_voxel_remesh(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_voxel_remesh"
+    bl_label = "Voxel Remesh"
+    bl_description = "Rebuild the active sculpt using Blender's native voxel remesher"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "SCULPT" and _active_mesh(context)
+
+    def execute(self, context):
+        obj = _active_mesh(context)
+        obj.data.remesh_voxel_size = context.scene.formforge_sculpt_voxel_size
+        try:
+            bpy.ops.object.voxel_remesh()
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FORGE_OT_sculpt_multires(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_multires"
+    bl_label = "Multires Action"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(items=(
+        ("ADD", "Add", ""),
+        ("SUBDIVIDE", "Subdivide", ""),
+        ("LEVEL_UP", "Level Up", ""),
+        ("LEVEL_DOWN", "Level Down", ""),
+        ("DELETE_HIGHER", "Delete Higher", ""),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return _active_mesh(context) is not None
+
+    def execute(self, context):
+        obj = _active_mesh(context)
+        modifier = _multires_modifier(obj)
+        if self.action == "ADD":
+            modifier = obj.modifiers.new("FormForge Multires", "MULTIRES")
+        if not modifier:
+            self.report({"ERROR"}, "Add a Multires modifier first")
+            return {"CANCELLED"}
+        try:
+            if self.action == "SUBDIVIDE":
+                bpy.ops.object.multires_subdivide(modifier=modifier.name, mode="CATMULL_CLARK")
+            elif self.action == "DELETE_HIGHER":
+                bpy.ops.object.multires_higher_levels_delete(modifier=modifier.name)
+            elif self.action == "LEVEL_UP":
+                modifier.sculpt_levels = min(modifier.sculpt_levels + 1, modifier.total_levels)
+            elif self.action == "LEVEL_DOWN":
+                modifier.sculpt_levels = max(modifier.sculpt_levels - 1, 0)
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+

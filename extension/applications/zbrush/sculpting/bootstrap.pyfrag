@@ -1,0 +1,208 @@
+"""FormForge Sculpt workspace integration.
+
+This module deliberately delegates deformation, topology, tablet input and undo
+to Blender's compiled sculpt implementation.  It contains only UI, mode and
+workflow glue, keeping sculpt state separate from FormForge Quad Draw.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+from datetime import datetime, timezone
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper, ImportHelper
+from mathutils import Vector
+
+
+LOG_TEXT_NAME = "FormForge Developer Log"
+_SCULPT_KEYMAPS = []
+_ZBRUSH_LISTENER_RUNNING = False
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _log_path() -> str:
+    try:
+        base = bpy.utils.user_resource("CONFIG", path="formforge", create=False)
+        os.makedirs(base, exist_ok=True)
+    except OSError:
+        base = os.path.join(tempfile.gettempdir(), "formforge")
+        os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "formforge-dev.log")
+
+
+def log_event(level: str, message: str, **details) -> None:
+    """Record ZBrush drawer events in the shared FormForge diagnostic log."""
+    entry = {
+        "time": _utc_now(),
+        "level": level.upper(),
+        "message": message,
+        "details": details,
+    }
+    line = json.dumps(entry, ensure_ascii=False, default=str)
+    try:
+        text = bpy.data.texts.get(LOG_TEXT_NAME) or bpy.data.texts.new(LOG_TEXT_NAME)
+        text.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        with open(_log_path(), "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+
+
+BRUSH_TOOLS = (
+    ("builtin_brush.Draw", "Standard", "General surface building"),
+    ("builtin_brush.Move", "Move", "Move large forms"),
+    ("builtin_brush.Smooth", "Smooth", "Smooth surface detail"),
+    ("builtin_brush.Clay", "Clay", "Build clay-like volume"),
+    ("builtin_brush.Clay Strips", "Clay Buildup", "Build overlapping clay strips"),
+    ("builtin_brush.Crease", "Dam Standard / Crease", "Carve or pinch creases"),
+    ("builtin_brush.Inflate", "Inflate", "Inflate along surface normals"),
+    ("builtin_brush.Pinch", "Pinch", "Pull vertices toward the stroke"),
+    ("builtin_brush.Flatten", "Flatten", "Flatten toward the sculpt plane"),
+    ("builtin_brush.Scrape", "Scrape", "Scrape peaks from the surface"),
+    ("builtin_brush.Fill", "Fill", "Fill surface valleys"),
+    ("builtin_brush.Grab", "Grab", "Grab and move a surface region"),
+    ("builtin_brush.Snake Hook", "Snake Hook", "Pull forms from the surface"),
+    ("builtin_brush.Elastic Deform", "Elastic Deform", "Elastic large-form deformation"),
+    ("builtin_brush.Layer", "Layer", "Build toward a persistent height"),
+    ("builtin_brush.Mask", "Mask", "Paint sculpt protection"),
+    ("builtin_brush.Draw Sharp", "Draw Sharp", "Draw a sharp ridge or groove"),
+    ("builtin_brush.Cloth", "Cloth", "Cloth-like surface deformation"),
+)
+
+
+def _active_mesh(context):
+    obj = context.active_object
+    return obj if obj and obj.type == "MESH" else None
+
+
+def _sculpt_settings(context):
+    return context.scene.tool_settings.sculpt
+
+
+def _multires_modifier(obj):
+    return next((modifier for modifier in obj.modifiers if modifier.type == "MULTIRES"), None)
+
+
+def _evaluated_counts(context, obj):
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        return len(mesh.vertices), len(mesh.edges), len(mesh.polygons)
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _topology_fingerprint(mesh):
+    digest = hashlib.sha256()
+    digest.update(f"v:{len(mesh.vertices)}|e:{len(mesh.edges)}|p:{len(mesh.polygons)}|".encode())
+    for edge in mesh.edges:
+        digest.update(f"e:{edge.vertices[0]},{edge.vertices[1]};".encode())
+    for polygon in mesh.polygons:
+        digest.update(("p:" + ",".join(map(str, polygon.vertices)) + ";").encode())
+    return digest.hexdigest()
+
+
+def _evaluated_topology(context, obj):
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        counts = (len(mesh.vertices), len(mesh.edges), len(mesh.polygons))
+        return counts, _topology_fingerprint(mesh)
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _level_mesh_snapshot(context, obj):
+    """Return stable, local-space vertex IDs and topology for the visible level."""
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        vertices = [tuple(vertex.co) for vertex in mesh.vertices]
+        edges = [tuple(edge.vertices) for edge in mesh.edges]
+        faces = [tuple(polygon.vertices) for polygon in mesh.polygons]
+        return vertices, edges, faces
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _write_stable_obj(filepath, vertices, faces, object_name):
+    """Write an OBJ whose v-line order is the FormForge subdivision vertex ID."""
+    with open(filepath, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("# FormForge stable subdivision transfer\n")
+        handle.write("# Vertex ID is the 1-based order of each v record; UV records are ignored on reimport.\n")
+        handle.write(f"o {object_name}_FormForgeTransfer\n")
+        for x, y, z in vertices:
+            handle.write(f"v {x:.17g} {y:.17g} {z:.17g}\n")
+        for face in faces:
+            handle.write("f " + " ".join(str(index + 1) for index in face) + "\n")
+
+
+def _read_obj_vertex_ids(filepath):
+    """Read only ordered OBJ positions. vt/vn/f records cannot change vertex identity."""
+    vertices = []
+    with open(filepath, "r", encoding="utf-8-sig", errors="replace") as handle:
+        for line_number, line in enumerate(handle, 1):
+            fields = line.strip().split()
+            if not fields or fields[0] != "v":
+                continue
+            if len(fields) < 4:
+                raise RuntimeError(f"Invalid vertex record on line {line_number}")
+            try:
+                vertices.append(tuple(float(value) for value in fields[1:4]))
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid vertex coordinate on line {line_number}") from exc
+    return vertices
+
+
+def _roundtrip_records(obj):
+    try:
+        records = json.loads(obj.get("formforge_roundtrip_records", "{}"))
+    except (TypeError, ValueError):
+        records = {}
+    return records if isinstance(records, dict) else {}
+
+
+def _set_active_only(context, obj):
+    for selected in tuple(context.selected_objects):
+        selected.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+
+
+def _export_mesh(filepath, file_format):
+    if file_format == "OBJ":
+        bpy.ops.wm.obj_export(
+            filepath=filepath,
+            export_selected_objects=True,
+            apply_modifiers=True,
+            export_uv=True,
+            export_normals=True,
+            export_materials=True,
+        )
+    else:
+        bpy.ops.export_scene.fbx(
+            filepath=filepath,
+            use_selection=True,
+            use_mesh_modifiers=True,
+            add_leaf_bones=False,
+            bake_anim=False,
+        )
+
+
+def _import_mesh(filepath, file_format):
+    if file_format == "OBJ":
+        bpy.ops.wm.obj_import(filepath=filepath)
+    else:
+        bpy.ops.import_scene.fbx(filepath=filepath, use_anim=False)

@@ -1,0 +1,2572 @@
+def _poll_live_mesh(_scene, obj):
+    return obj is not None and obj.type == "MESH"
+
+
+def _unlock_live_surface(target):
+    if not target:
+        return
+    if "formforge_previous_hide_select" in target:
+        target.hide_select = bool(target["formforge_previous_hide_select"])
+        target.pop("formforge_previous_hide_select", None)
+    target.pop("formforge_live", None)
+
+
+# The modal operator is intentionally kept as a module-level runtime reference.
+# Blender operators cannot otherwise be addressed by a button while they are
+# running.  This lets UI controls perform harmless state-only actions (such as
+# clearing uncommitted dots) immediately without restarting or replacing the
+# Quad Draw tool.
+_ACTIVE_QUAD_DRAW = None
+
+
+def _detach_retopo_from_live(obj, live):
+    """Remove every persistent dependency on the Live projection object."""
+    if obj is None:
+        return 0
+    world = obj.matrix_world.copy()
+    removed = 0
+    if live is not None and obj.data is live.data:
+        # Repair an old/accidental shared mesh datablock without changing the
+        # visible result. Quad Draw output must own independent mesh data.
+        obj.data = obj.data.copy()
+        removed += 1
+    for modifier in tuple(obj.modifiers):
+        if modifier.type == "SHRINKWRAP" and (
+            modifier.name.startswith("FormForge Live Surface")
+            or (
+                live is not None
+                and getattr(modifier, "target", None) is live
+            )
+        ):
+            obj.modifiers.remove(modifier)
+            removed += 1
+            continue
+        # Retain symmetry itself, but end its dependency on the Live object.
+        if (
+            live is not None
+            and modifier.type == "MIRROR"
+            and modifier.name == "FormForge Quad Draw Symmetry"
+            and getattr(modifier, "mirror_object", None) is live
+        ):
+            modifier.mirror_object = None
+            removed += 1
+    if live is not None and obj.parent is live:
+        obj.parent = None
+        obj.matrix_world = world
+        removed += 1
+    for constraint in tuple(obj.constraints):
+        if live is not None and getattr(constraint, "target", None) is live:
+            obj.constraints.remove(constraint)
+            removed += 1
+    obj["formforge_retopo_detached"] = True
+    obj.pop("formforge_live_surface", None)
+    obj.pop("formforge_live_target", None)
+    obj.hide_select = False
+    obj.hide_viewport = False
+    return removed
+
+
+def _bake_formforge_symmetry(context, obj, live):
+    """Bake only Quad Draw's temporary symmetry history into clean mesh data."""
+    if obj is None:
+        return 0
+    baked = 0
+    previous_active = context.view_layer.objects.active
+    previous_selected = tuple(context.selected_objects)
+    try:
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for selected in previous_selected:
+            selected.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        for modifier in tuple(obj.modifiers):
+            if (
+                modifier.type == "MIRROR"
+                and modifier.name == "FormForge Quad Draw Symmetry"
+            ):
+                # The Live object is only the temporary symmetry plane. Applying
+                # the modifier preserves the visible result and removes the
+                # final dependency instead of changing the plane on detach.
+                bpy.ops.object.modifier_apply(modifier=modifier.name)
+                baked += 1
+    except Exception as exc:
+        # Never leave a Live target latched if Blender refuses to apply (for
+        # example because the object data is externally linked).
+        modifier = obj.modifiers.get("FormForge Quad Draw Symmetry")
+        if modifier is not None and getattr(modifier, "mirror_object", None) is live:
+            modifier.mirror_object = None
+        log_event(
+            "WARNING",
+            "Could not bake Quad Draw symmetry; Live reference removed",
+            object=obj.name,
+            error=str(exc),
+        )
+    finally:
+        for selected in tuple(context.selected_objects):
+            selected.select_set(False)
+        for selected in previous_selected:
+            if selected.name in bpy.data.objects:
+                selected.select_set(True)
+        if previous_active and previous_active.name in bpy.data.objects:
+            context.view_layer.objects.active = previous_active
+        else:
+            context.view_layer.objects.active = obj
+            obj.select_set(True)
+    return baked
+
+
+def _finish_live_session(context, obj, live):
+    """Bake Quad Draw output and end all scene/object Live ownership."""
+    baked = _bake_formforge_symmetry(context, obj, live)
+    removed = _detach_retopo_from_live(obj, live)
+    if live is not None:
+        _unlock_live_surface(live)
+    if context.scene.formforge_live_surface is live:
+        context.scene.formforge_live_surface = None
+    return baked, removed
+
+
+class FORGE_OT_make_live(bpy.types.Operator):
+    bl_idname = "formforge.make_live"
+    bl_label = "Make Live"
+    bl_description = "Use the selected mesh as the projection surface for Quad Draw"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        target = context.active_object
+        if context.mode != "OBJECT" or not target or target.type != "MESH":
+            self.report({"WARNING"}, "Select one mesh in Object Mode")
+            return {"CANCELLED"}
+        previous = context.scene.formforge_live_surface
+        if previous and previous != target:
+            _unlock_live_surface(previous)
+        context.scene.formforge_live_surface = target
+        target["formforge_live"] = True
+        if "formforge_previous_hide_select" not in target:
+            target["formforge_previous_hide_select"] = bool(target.hide_select)
+        target.select_set(False)
+        target.hide_select = True
+        target.show_wire = True
+        log_event("INFO", "Live surface set", target=target.name)
+        self.report({"INFO"}, f"{target.name} is now the live surface")
+        return {"FINISHED"}
+
+
+class FORGE_OT_quad_draw_clear_dots(bpy.types.Operator):
+    bl_idname = "formforge.quad_draw_clear_dots"
+    bl_label = "Clear Dots"
+    bl_description = "Clear pending Quad Draw dots and stored stroke guides without deleting committed mesh"
+
+    def execute(self, context):
+        global _ACTIVE_QUAD_DRAW
+        context.scene.formforge_quad_clear_request += 1
+        active = _ACTIVE_QUAD_DRAW
+        if active is not None and not getattr(active, "cleaned", True):
+            active.pending = []
+            active.preview_face = None
+            active.stroke_guide = None
+            active.stroke_points = []
+            active.stroke_screen_points = []
+            active.last_contour = None
+            active.last_edge = None
+            active.clear_request_seen = context.scene.formforge_quad_clear_request
+            area = getattr(active, "source_area", None)
+            if area is not None:
+                area.tag_redraw()
+            self.report({"INFO"}, "Pending dots and guides cleared")
+        else:
+            self.report({"INFO"}, "No active Quad Draw dots to clear")
+        return {"FINISHED"}
+
+
+class FORGE_OT_quad_draw_separate_mesh(bpy.types.Operator):
+    """End Live projection and leave an independently transformable mesh."""
+
+    bl_idname = "formforge.quad_draw_separate_mesh"
+    bl_label = "Separate Retopo Mesh"
+    bl_description = (
+        "Finish Quad Draw and remove FormForge Live/conform history while "
+        "preserving the retopology mesh in world space"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        active = globals().get("_ACTIVE_QUAD_DRAW")
+        obj = getattr(active, "retopo", None) if active is not None else context.active_object
+        return obj is not None and obj.type == "MESH"
+
+    def execute(self, context):
+        global _ACTIVE_QUAD_DRAW
+        active = _ACTIVE_QUAD_DRAW
+        obj = getattr(active, "retopo", None) if active is not None else context.active_object
+        if obj is None or obj.type != "MESH":
+            self.report({"WARNING"}, "Select a retopology mesh")
+            return {"CANCELLED"}
+
+        if active is not None:
+            active._finish(context)
+
+        live = context.scene.formforge_live_surface
+        baked, removed = _finish_live_session(context, obj, live)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        log_event(
+            "INFO",
+            "Retopo mesh separated from Live surface",
+            object=obj.name,
+            links_removed=removed,
+            symmetry_baked=baked,
+        )
+        self.report({"INFO"}, f"{obj.name} is now an independent mesh")
+        return {"FINISHED"}
+
+
+class FORGE_OT_maya_dolly(bpy.types.Operator):
+    """Temporarily dolly the 3D view while Alt+RMB is held."""
+
+    bl_idname = "formforge.maya_dolly"
+    bl_label = "Maya Dolly"
+    bl_description = "Hold Alt+Right Mouse and drag right/up to zoom in or left/down to zoom out"
+    bl_options = {"INTERNAL", "BLOCKING"}
+
+    _start_distance = 0.0
+    _last_mouse_x = 0
+    _last_mouse_y = 0
+
+    @classmethod
+    def poll(cls, context):
+        return context.area is not None and context.area.type == "VIEW_3D"
+
+    def _finish(self, context):
+        if context.area:
+            context.area.header_text_set(None)
+            context.area.tag_redraw()
+
+    def invoke(self, context, event):
+        region_data = context.region_data
+        if region_data is None:
+            return {"CANCELLED"}
+        self._start_distance = region_data.view_distance
+        self._last_mouse_x = event.mouse_x
+        self._last_mouse_y = event.mouse_y
+        context.area.header_text_set(
+            "Maya Dolly: drag right/up to zoom in, left/down to zoom out; release RMB to finish"
+        )
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        region_data = context.region_data
+        if region_data is None:
+            self._finish(context)
+            return {"CANCELLED"}
+
+        if event.type == "MOUSEMOVE":
+            dx = event.mouse_x - self._last_mouse_x
+            dy = event.mouse_y - self._last_mouse_y
+            # Maya accepts horizontal and vertical motion. Using the dominant
+            # axis prevents opposing diagonal motion from cancelling itself.
+            motion = dx if abs(dx) >= abs(dy) else dy
+            if motion:
+                factor = math.exp(-motion * 0.012)
+                region_data.view_distance = max(
+                    0.0001, min(1_000_000.0, region_data.view_distance * factor)
+                )
+                self._last_mouse_x = event.mouse_x
+                self._last_mouse_y = event.mouse_y
+                context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+
+        if event.type == "RIGHTMOUSE" and event.value == "RELEASE":
+            self._finish(context)
+            return {"FINISHED"}
+
+        if event.type == "ESC" and event.value == "PRESS":
+            region_data.view_distance = self._start_distance
+            self._finish(context)
+            return {"CANCELLED"}
+
+        return {"RUNNING_MODAL"}
+
+
+class FORGE_OT_toggle_soft_selection(bpy.types.Operator):
+    bl_idname = "formforge.toggle_soft_selection"
+    bl_label = "Toggle Soft Selection"
+    bl_description = "Toggle Maya-style Soft Selection using Blender proportional editing"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def execute(self, context):
+        settings = context.scene.tool_settings
+        if context.mode == "EDIT_MESH":
+            settings.use_proportional_edit = not settings.use_proportional_edit
+            enabled = settings.use_proportional_edit
+        else:
+            settings.use_proportional_edit_objects = not settings.use_proportional_edit_objects
+            enabled = settings.use_proportional_edit_objects
+        state = "On" if enabled else "Off"
+        self.report({"INFO"}, f"Soft Selection: {state}")
+        log_event("INFO", "Soft Selection toggled", enabled=enabled, mode=context.mode)
+        return {"FINISHED"}
+
+
+class FORGE_OT_toggle_isolate_selected(bpy.types.Operator):
+    bl_idname = "formforge.toggle_isolate_selected"
+    bl_label = "Toggle Isolate Selected"
+    bl_description = "Toggle selected objects in and out of an isolated local view"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.area is not None and context.area.type == "VIEW_3D"
+
+    def execute(self, context):
+        leaving_isolate = context.space_data.local_view is not None
+        if not leaving_isolate and not context.selected_objects:
+            self.report({"WARNING"}, "Select at least one object to isolate")
+            return {"CANCELLED"}
+        try:
+            bpy.ops.view3d.localview(frame_selected=False)
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        state = "Off" if leaving_isolate else "On"
+        self.report({"INFO"}, f"Isolate Selected: {state}")
+        log_event("INFO", "Isolate Selected toggled", enabled=not leaving_isolate)
+        return {"FINISHED"}
+
+
+class FORGE_OT_remove_live(bpy.types.Operator):
+    bl_idname = "formforge.remove_live"
+    bl_label = "Remove Live"
+    bl_description = "Clear the current Quad Draw live surface"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        target = context.scene.formforge_live_surface
+        if target:
+            name = target.name
+            _unlock_live_surface(target)
+            context.scene.formforge_live_surface = None
+            log_event("INFO", "Live surface cleared", target=name)
+            self.report({"INFO"}, f"Live removed from {name}")
+        return {"FINISHED"}
+
+
+class FORGE_OT_quad_draw_modal(bpy.types.Operator):
+    bl_idname = "formforge.quad_draw"
+    bl_label = "FormForge Quad Draw"
+    bl_description = "Draw connected quad strips directly on a live mesh surface"
+    bl_options = {"REGISTER", "UNDO", "BLOCKING"}
+
+    @staticmethod
+    def _resample_path(path, count, cyclic=False):
+        """Return evenly spaced samples without depending on RetopoFlow internals."""
+        points = [Vector(point) for point in path]
+        if len(points) < 2:
+            return points
+        working = points + ([points[0]] if cyclic else [])
+        lengths = [(b - a).length for a, b in zip(working, working[1:])]
+        total = sum(lengths)
+        if total <= 1e-9:
+            return [points[0].copy() for _ in range(count)]
+        divisor = count if cyclic else max(1, count - 1)
+        targets = [total * index / divisor for index in range(count)]
+        samples = []
+        segment = 0
+        travelled = 0.0
+        for target in targets:
+            while segment < len(lengths) - 1 and travelled + lengths[segment] < target:
+                travelled += lengths[segment]
+                segment += 1
+            length = lengths[segment]
+            factor = 0.0 if length <= 1e-9 else (target - travelled) / length
+            samples.append(working[segment].lerp(working[segment + 1], factor))
+        return samples
+
+    def _begin_draw_stroke(self, context, event):
+        location = self._surface_hit(context, event)
+        if location is None:
+            return False
+        self.stroke_active = True
+        self.stroke_points = [tuple(location)]
+        self.stroke_screen_points = [
+            (event.mouse_region_x, event.mouse_region_y)
+        ]
+        context.workspace.status_text_set("Draw across the live surface; release LMB to evaluate")
+        return True
+
+    def _append_draw_stroke(self, context, event):
+        location = self._surface_hit(context, event)
+        if location is None:
+            return
+        screen = Vector((event.mouse_region_x, event.mouse_region_y))
+        if self.stroke_screen_points:
+            previous = Vector(self.stroke_screen_points[-1])
+            if (screen - previous).length < 3.0:
+                return
+        self.stroke_points.append(tuple(location))
+        self.stroke_screen_points.append(tuple(screen))
+
+    def _commit_guide_strip(self, context):
+        if len(self.stroke_points) < 2:
+            return False
+        guide = [Vector(point) for point in self.stroke_points]
+        if self.stroke_guide is None:
+            border = self._nearby_border_guide(context)
+            if border is not None:
+                border_points, border_indices = border
+                return self._build_guide_strip(
+                    context, border_points, guide, "nearby border",
+                    first_indices=border_indices,
+                )
+        if self.stroke_guide is None:
+            self.stroke_guide = guide
+            self.report({"INFO"}, "First guide stored; draw a second roughly parallel guide")
+            context.workspace.status_text_set(
+                "Guide Strips: first guide stored | draw second guide | Backspace clears guide"
+            )
+            return True
+        return self._build_guide_strip(context, self.stroke_guide, guide, "two guides")
+
+    def _nearby_border_guide(self, context):
+        """Match stroke endpoints to one connected open border path in screen space."""
+        usage = {}
+        for face in self.faces:
+            for index in range(len(face)):
+                edge = tuple(sorted((face[index], face[(index + 1) % len(face)])))
+                usage[edge] = usage.get(edge, 0) + 1
+        boundary = [edge for edge, count in usage.items() if count == 1]
+        if not boundary or len(self.stroke_screen_points) < 2:
+            return None
+
+        adjacency = {}
+        for a, b in boundary:
+            adjacency.setdefault(a, set()).add(b)
+            adjacency.setdefault(b, set()).add(a)
+        projected = {}
+        for vertex in adjacency:
+            point = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(self.points[vertex])
+            )
+            if point is not None:
+                projected[vertex] = point
+        if len(projected) < 2:
+            return None
+
+        start_screen = Vector(self.stroke_screen_points[0])
+        end_screen = Vector(self.stroke_screen_points[-1])
+        start = min(projected, key=lambda vertex: (projected[vertex] - start_screen).length_squared)
+        end = min(projected, key=lambda vertex: (projected[vertex] - end_screen).length_squared)
+        tolerance = max(28.0, min(300.0, context.scene.formforge_quad_border_detect_px))
+        if (
+            start == end
+            or (projected[start] - start_screen).length > tolerance
+            or (projected[end] - end_screen).length > tolerance
+        ):
+            return None
+
+        queue = [(start, [start])]
+        visited = {start}
+        path = None
+        while queue:
+            vertex, chain = queue.pop(0)
+            if vertex == end:
+                path = chain
+                break
+            for neighbour in adjacency.get(vertex, ()):
+                if neighbour not in visited:
+                    visited.add(neighbour)
+                    queue.append((neighbour, chain + [neighbour]))
+        if not path or len(path) < 2:
+            return None
+
+        border_samples = self._resample_path(
+            [Vector(self.points[index]) for index in path],
+            min(16, max(3, len(self.stroke_screen_points))),
+        )
+        stroke_samples = self._resample_path(
+            [Vector(point) for point in self.stroke_points], len(border_samples)
+        )
+        screen_error = []
+        for border_point, stroke_point in zip(border_samples, stroke_samples):
+            a = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, border_point
+            )
+            b = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, stroke_point
+            )
+            if a is not None and b is not None:
+                screen_error.append((a - b).length)
+        if not screen_error or sum(screen_error) / len(screen_error) > tolerance:
+            return None
+        return [Vector(self.points[index]) for index in path], path
+
+    def _build_guide_strip(
+        self, context, first_guide, second_guide, source, first_indices=None
+    ):
+        columns = (
+            len(first_indices)
+            if first_indices is not None
+            else context.scene.formforge_quad_strip_segments + 1
+        )
+        first = self._resample_path(first_guide, columns)
+        second = self._resample_path(second_guide, columns)
+        direct = sum((a - b).length_squared for a, b in zip(first, second))
+        reverse = sum((a - b).length_squared for a, b in zip(first, reversed(second)))
+        if reverse < direct:
+            second.reverse()
+        rows = context.scene.formforge_quad_strip_rows + 2
+        self._push_undo()
+        grid = []
+        for row in range(rows):
+            factor = row / (rows - 1)
+            if row == 0 and first_indices is not None:
+                grid.append(list(first_indices))
+                continue
+            indices = []
+            for a, b in zip(first, second):
+                point = self._project_to_surface(context, a.lerp(b, factor))
+                indices.append(len(self.points))
+                self.points.append(tuple(point))
+            grid.append(indices)
+        for row in range(rows - 1):
+            for column in range(columns - 1):
+                self.faces.append(self._orient_face((
+                    grid[row][column],
+                    grid[row][column + 1],
+                    grid[row + 1][column + 1],
+                    grid[row + 1][column],
+                )))
+        self.stroke_guide = None
+        self.pending = []
+        self.last_edge = None
+        self._sync_mesh()
+        self.report(
+            {"INFO"},
+            f"Created {rows - 2} intermediate loops and {(rows - 1) * (columns - 1)} quads",
+        )
+        log_event(
+            "INFO", "Quad Draw guide strip committed",
+            rows=rows, columns=columns, faces=(rows - 1) * (columns - 1),
+            source=source,
+        )
+        return True
+
+    @staticmethod
+    def _plane_triangle_segment(triangle, origin, normal, epsilon):
+        distances = [(point - origin).dot(normal) for point in triangle]
+        hits = []
+        for index in range(3):
+            a, b = triangle[index], triangle[(index + 1) % 3]
+            da, db = distances[index], distances[(index + 1) % 3]
+            if abs(da) <= epsilon:
+                hits.append(a)
+            if da * db < -(epsilon * epsilon):
+                hits.append(a.lerp(b, da / (da - db)))
+        unique = []
+        for hit in hits:
+            if not any((hit - other).length <= epsilon for other in unique):
+                unique.append(hit)
+        return unique[:2] if len(unique) >= 2 else None
+
+    def _contour_paths(self, origin, normal):
+        epsilon = max(1e-6, self.target_scale * 1e-5)
+        segments = []
+        for triangle in self.surface_triangles:
+            segment = self._plane_triangle_segment(triangle, origin, normal, epsilon)
+            if segment:
+                segments.append(segment)
+        paths = []
+        join_distance = max(epsilon * 8.0, self.target_scale * 2e-4)
+        while segments:
+            segment = segments.pop()
+            path = [segment[0], segment[1]]
+            changed = True
+            while changed:
+                changed = False
+                for index, candidate in enumerate(segments):
+                    combinations = (
+                        ((path[-1] - candidate[0]).length, "END", candidate[1]),
+                        ((path[-1] - candidate[1]).length, "END", candidate[0]),
+                        ((path[0] - candidate[1]).length, "START", candidate[0]),
+                        ((path[0] - candidate[0]).length, "START", candidate[1]),
+                    )
+                    distance, side, point = min(combinations, key=lambda item: item[0])
+                    if distance <= join_distance:
+                        if side == "END":
+                            path.append(point)
+                        else:
+                            path.insert(0, point)
+                        segments.pop(index)
+                        changed = True
+                        break
+            if len(path) >= 3:
+                paths.append(path)
+        return paths
+
+    def _commit_contour(self, context):
+        if len(self.stroke_points) < 2:
+            return False
+        start = Vector(self.stroke_points[0])
+        end = Vector(self.stroke_points[-1])
+        tangent = end - start
+        if tangent.length_squared <= 1e-10:
+            return False
+        middle_screen = Vector(self.stroke_screen_points[len(self.stroke_screen_points) // 2])
+        view_direction = view3d_utils.region_2d_to_vector_3d(
+            context.region, context.region_data, middle_screen
+        ).normalized()
+        plane_normal = tangent.normalized().cross(view_direction)
+        if plane_normal.length_squared <= 1e-10:
+            return False
+        plane_normal.normalize()
+        origin = sum((Vector(point) for point in self.stroke_points), Vector()) / len(self.stroke_points)
+        paths = self._contour_paths(origin, plane_normal)
+        if not paths:
+            self.report({"INFO"}, "No closed source contour found under this stroke")
+            return False
+        path = min(
+            paths,
+            key=lambda candidate: min((point - origin).length_squared for point in candidate),
+        )
+        cyclic = (path[0] - path[-1]).length <= max(
+            self.target_scale * 0.01, self.target_scale * 2e-4
+        )
+        if not cyclic:
+            self.report({"INFO"}, "Contour reached an open/non-manifold source boundary")
+        count = (
+            len(self.last_contour)
+            if self.last_contour and context.scene.formforge_quad_auto_bridge_contours
+            else context.scene.formforge_quad_contour_vertices
+        )
+        sampled = self._resample_path(path, count, cyclic=cyclic)
+        self._push_undo()
+        indices = []
+        for point in sampled:
+            indices.append(len(self.points))
+            self.points.append(tuple(self._project_to_surface(context, point)))
+        if (
+            self.last_contour
+            and len(self.last_contour) == len(indices)
+            and context.scene.formforge_quad_auto_bridge_contours
+        ):
+            previous = self.last_contour
+            best = None
+            for reverse in (False, True):
+                candidate = list(reversed(indices)) if reverse else list(indices)
+                for offset in range(len(candidate)):
+                    shifted = candidate[offset:] + candidate[:offset]
+                    cost = sum(
+                        (Vector(self.points[a]) - Vector(self.points[b])).length_squared
+                        for a, b in zip(previous, shifted)
+                    )
+                    if best is None or cost < best[0]:
+                        best = (cost, shifted)
+            indices = best[1]
+            for index in range(len(indices)):
+                next_index = (index + 1) % len(indices)
+                self.faces.append(self._orient_face((
+                    previous[index], previous[next_index],
+                    indices[next_index], indices[index],
+                )))
+        self.last_contour = indices
+        self.pending = []
+        self.last_edge = None
+        self._sync_mesh()
+        self.report(
+            {"INFO"},
+            f"Contour created with {len(indices)} vertices"
+            + (" and bridged" if self.faces else ""),
+        )
+        log_event("INFO", "Quad Draw contour committed", vertices=len(indices))
+        return True
+
+    def _finish_draw_stroke(self, context):
+        self.stroke_active = False
+        mode = context.scene.formforge_quad_creation_mode
+        if mode == "STROKES":
+            result = self._commit_guide_strip(context)
+        else:
+            result = self._commit_contour(context)
+        self.stroke_points = []
+        self.stroke_screen_points = []
+        context.area.tag_redraw()
+        return result
+
+    def _capture_state(self):
+        return (
+            [tuple(point) for point in self.points],
+            [tuple(face) for face in self.faces],
+            list(self.pending),
+            tuple(self.last_edge) if self.last_edge else None,
+            list(self.last_contour) if self.last_contour else None,
+            [tuple(point) for point in self.stroke_guide] if self.stroke_guide else None,
+        )
+
+    def _restore_state(self, context, state):
+        self.points, self.faces, self.pending, self.last_edge = (
+            [tuple(point) for point in state[0]],
+            [tuple(face) for face in state[1]],
+            list(state[2]),
+            tuple(state[3]) if state[3] else None,
+        )
+        self.last_contour = list(state[4]) if len(state) > 4 and state[4] else None
+        self.stroke_guide = (
+            [Vector(point) for point in state[5]]
+            if len(state) > 5 and state[5] else None
+        )
+        self.tweak_index = None
+        self.tweak_indices = []
+        self.tweak_kind = None
+        self.tweak_anchor = None
+        self.tweak_original = {}
+        self.tweak_seed_indices = []
+        self.tweak_weights = {}
+        self.relax_index = None
+        self.relax_active = False
+        self.relax_weights = {}
+        self.preview_face = None
+        self._sync_mesh()
+        context.area.tag_redraw()
+
+    def _push_undo(self):
+        self.undo_history.append(self._capture_state())
+        if len(self.undo_history) > 100:
+            self.undo_history.pop(0)
+        self.redo_history.clear()
+
+    def _undo_step(self, context):
+        if not self.undo_history:
+            self.report({"INFO"}, "Nothing more to undo in Quad Draw")
+            return
+        self.redo_history.append(self._capture_state())
+        self._restore_state(context, self.undo_history.pop())
+        log_event("INFO", "Quad Draw undo")
+
+    def _redo_step(self, context):
+        if not self.redo_history:
+            self.report({"INFO"}, "Nothing to redo in Quad Draw")
+            return
+        self.undo_history.append(self._capture_state())
+        self._restore_state(context, self.redo_history.pop())
+        log_event("INFO", "Quad Draw redo")
+
+    def _surface_hit(self, context, event):
+        region = context.region
+        rv3d = context.region_data
+        coord = (event.mouse_region_x, event.mouse_region_y)
+        origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
+        direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
+        local_origin = self.target_inverse @ origin
+        local_direction = (self.target_inverse.to_3x3() @ direction).normalized()
+        location, normal, _face, _distance = self.surface_bvh.ray_cast(
+            local_origin, local_direction
+        )
+        if location is None:
+            return None
+        world_location = self.target_matrix @ location
+        world_normal = (self.target_matrix.to_3x3() @ normal).normalized()
+        return world_location + world_normal * 0.002
+
+    def _sync_mesh(self):
+        """Commit topology transactionally without clear_geometry/from_pydata churn."""
+        bm = bmesh.new()
+        try:
+            vertices = [bm.verts.new(Vector(point)) for point in self.points]
+            bm.verts.ensure_lookup_table()
+            for face in self.faces:
+                if len(set(face)) < 3 or any(i >= len(vertices) for i in face):
+                    continue
+                try:
+                    bm.faces.new([vertices[i] for i in face])
+                except ValueError:
+                    pass
+            bm.normal_update()
+            bm.to_mesh(self.mesh)
+            self.mesh.update()
+        finally:
+            bm.free()
+
+    def _orient_face(self, face):
+        """Keep shared-edge winding coherent, then face away from the Live surface."""
+        oriented = tuple(face)
+        for existing in self.faces:
+            existing_edges = {
+                (existing[i], existing[(i + 1) % len(existing)])
+                for i in range(len(existing))
+            }
+            for index in range(len(oriented)):
+                edge = (oriented[index], oriented[(index + 1) % len(oriented)])
+                if edge in existing_edges:
+                    return tuple(reversed(oriented))
+                if (edge[1], edge[0]) in existing_edges:
+                    return oriented
+
+        if len(oriented) < 3:
+            return oriented
+        a, b, c = (Vector(self.points[index]) for index in oriented[:3])
+        face_normal = (b - a).cross(c - a)
+        if face_normal.length_squared == 0:
+            return oriented
+        centroid = sum((Vector(self.points[index]) for index in oriented), Vector()) / len(oriented)
+        local_centroid = self.target_inverse @ centroid
+        _location, live_normal, _face_index, _distance = self.surface_bvh.find_nearest(local_centroid)
+        if live_normal is None:
+            return oriented
+        world_live_normal = (self.target_matrix.to_3x3() @ live_normal).normalized()
+        return tuple(reversed(oriented)) if face_normal.normalized().dot(world_live_normal) < 0 else oriented
+
+    def _nearest_vertex(self, context, event, radius=18.0):
+        coord = Vector((event.mouse_region_x, event.mouse_region_y))
+        nearest = None
+        best = radius
+        for index, point in enumerate(self.points):
+            projected = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(point)
+            )
+            if projected is None:
+                continue
+            distance = (projected - coord).length
+            if distance < best:
+                nearest, best = index, distance
+        return nearest
+
+    def _nearest_edge(self, context, event, radius=20.0):
+        coord = Vector((event.mouse_region_x, event.mouse_region_y))
+        edges = set()
+        for face in self.faces:
+            for index in range(len(face)):
+                edges.add(tuple(sorted((face[index], face[(index + 1) % len(face)]))))
+        nearest = None
+        best = radius
+        for edge in edges:
+            a = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(self.points[edge[0]])
+            )
+            b = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(self.points[edge[1]])
+            )
+            if a is None or b is None:
+                continue
+            segment = b - a
+            factor = 0.0 if segment.length_squared == 0 else max(
+                0.0, min(1.0, (coord - a).dot(segment) / segment.length_squared)
+            )
+            distance = (coord - (a + segment * factor)).length
+            if distance < best:
+                nearest, best = edge, distance
+        return nearest
+
+    def _nearest_boundary_edge(self, context, event, radius=18.0):
+        usage = {}
+        for face in self.faces:
+            for index in range(len(face)):
+                oriented = (face[index], face[(index + 1) % len(face)])
+                edge = tuple(sorted(oriented))
+                if edge in usage:
+                    usage[edge] = (usage[edge][0] + 1, usage[edge][1])
+                else:
+                    usage[edge] = (1, oriented)
+        coord = Vector((event.mouse_region_x, event.mouse_region_y))
+        nearest, best = None, radius
+        for edge, (count, oriented) in usage.items():
+            if count != 1:
+                continue
+            a = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(self.points[edge[0]])
+            )
+            b = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(self.points[edge[1]])
+            )
+            if a is None or b is None:
+                continue
+            segment = b - a
+            factor = 0.0 if segment.length_squared == 0 else max(
+                0.0, min(1.0, (coord - a).dot(segment) / segment.length_squared)
+            )
+            distance = (coord - (a + segment * factor)).length
+            if distance < best:
+                # Reverse the existing face direction so the adjoining face
+                # receives consistent winding across the shared edge.
+                nearest, best = (oriented[1], oriented[0]), distance
+        return nearest
+
+    def _boundary_extend_chain(self, start_edge, extend_mode):
+        """Follow regular quad-flow and stop at corners, poles or branches."""
+        if extend_mode == "EDGE":
+            return [start_edge[0], start_edge[1]], False
+        edge_usage = {}
+        all_edges = set()
+        for face in self.faces:
+            for index in range(len(face)):
+                oriented = (face[index], face[(index + 1) % len(face)])
+                key = tuple(sorted(oriented))
+                all_edges.add(key)
+                if key in edge_usage:
+                    edge_usage[key] = (edge_usage[key][0] + 1, edge_usage[key][1])
+                else:
+                    # Reverse face winding for an outward adjoining face.
+                    edge_usage[key] = (1, (oriented[1], oriented[0]))
+        boundary = [oriented for count, oriented in edge_usage.values() if count == 1]
+        if extend_mode == "BORDER":
+            chain = [start_edge[0], start_edge[1]]
+            used = {tuple(sorted(start_edge))}
+            closed = False
+            while True:
+                candidates = [
+                    edge for edge in boundary
+                    if edge[0] == chain[-1] and tuple(sorted(edge)) not in used
+                ]
+                if len(candidates) != 1:
+                    break
+                edge = candidates[0]
+                used.add(tuple(sorted(edge)))
+                if edge[1] == chain[0]:
+                    closed = True
+                    break
+                chain.append(edge[1])
+            return chain, closed
+        valence = {}
+        for a, b in all_edges:
+            valence[a] = valence.get(a, 0) + 1
+            valence[b] = valence.get(b, 0) + 1
+        chain = [start_edge[0], start_edge[1]]
+        used = {tuple(sorted(start_edge))}
+        closed = False
+        while valence.get(chain[-1]) == 3:
+            candidates = [
+                edge for edge in boundary
+                if edge[0] == chain[-1] and tuple(sorted(edge)) not in used
+            ]
+            if len(candidates) != 1:
+                break
+            edge = candidates[0]
+            if edge[1] == chain[0]:
+                used.add(tuple(sorted(edge)))
+                closed = True
+                break
+            chain.append(edge[1])
+            used.add(tuple(sorted(edge)))
+        while valence.get(chain[0]) == 3:
+            candidates = [
+                edge for edge in boundary
+                if edge[1] == chain[0] and tuple(sorted(edge)) not in used
+            ]
+            if len(candidates) != 1:
+                break
+            edge = candidates[0]
+            if edge[0] == chain[-1]:
+                used.add(tuple(sorted(edge)))
+                closed = True
+                break
+            chain.insert(0, edge[0])
+            used.add(tuple(sorted(edge)))
+        return chain, closed
+
+    def _begin_extend(self, context, event, extend_mode):
+        edge = self._nearest_boundary_edge(context, event, radius=30.0)
+        if edge is None:
+            self.report({"INFO"}, "Tab-drag an open boundary edge")
+            return False
+        self.extend_chain, self.extend_closed = self._boundary_extend_chain(
+            tuple(edge), extend_mode
+        )
+        self.extend_anchor = (
+            Vector(self.points[edge[0]]) + Vector(self.points[edge[1]])
+        ) * 0.5
+        self.extend_points = tuple(
+            tuple(self.points[vertex]) for vertex in self.extend_chain
+        )
+        mode = extend_mode.lower()
+        context.workspace.status_text_set(
+            f"Quad Draw Extend {mode}: drag across the live surface; release to commit"
+        )
+        return True
+
+    def _nearest_index_to_point(self, context, point, tolerance=None):
+        if tolerance is None:
+            tolerance = context.scene.formforge_quad_weld_tolerance
+        projected_point = view3d_utils.location_3d_to_region_2d(
+            context.region, context.region_data, Vector(point)
+        )
+        if projected_point is None:
+            return None
+        best, nearest = tolerance, None
+        for index, existing in enumerate(self.points):
+            projected = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(existing)
+            )
+            if projected is None:
+                continue
+            distance = (projected - projected_point).length
+            if distance < best:
+                best, nearest = distance, index
+        return nearest
+
+    def _commit_extend(self, context):
+        moved = self.extend_points is not None and any(
+            (Vector(self.extend_points[i]) - Vector(self.points[vertex])).length > 1e-5
+            for i, vertex in enumerate(self.extend_chain)
+        )
+        if moved:
+            self._push_undo()
+            new_indices = []
+            for point in self.extend_points:
+                welded = (
+                    self._nearest_index_to_point(context, point)
+                    if context.scene.formforge_quad_auto_weld else None
+                )
+                if welded is None:
+                    welded = len(self.points)
+                    self.points.append(tuple(point))
+                new_indices.append(welded)
+            pair_count = len(self.extend_chain) if self.extend_closed else len(self.extend_chain) - 1
+            for index in range(pair_count):
+                next_index = (index + 1) % len(self.extend_chain)
+                face = (
+                    self.extend_chain[index], self.extend_chain[next_index],
+                    new_indices[next_index], new_indices[index],
+                )
+                if len(set(face)) >= 3 and face not in self.faces:
+                    self.faces.append(face)
+            self._sync_mesh()
+            log_event(
+                "INFO", "Quad Draw boundary extended",
+                mode="loop" if len(self.extend_chain) > 2 else "edge",
+                segments=pair_count,
+            )
+        self.extend_chain = None
+        self.extend_closed = False
+        self.extend_anchor = None
+        self.extend_points = None
+        context.area.tag_redraw()
+
+    def _weld_vertex(self, source, target, push_undo=True):
+        if source == target:
+            return target
+        if push_undo:
+            self._push_undo()
+        remapped = []
+        for face in self.faces:
+            mapped = tuple(target if vertex == source else vertex for vertex in face)
+            if len(set(mapped)) >= 3:
+                remapped.append(mapped)
+        self.faces = remapped
+        self.points.pop(source)
+        self.faces = [
+            tuple(vertex - (vertex > source) for vertex in face) for face in self.faces
+        ]
+        self.pending = [
+            vertex - (vertex > source) for vertex in self.pending if vertex != source
+        ]
+        welded = target - (target > source)
+        self.last_edge = None
+        self._sync_mesh()
+        return welded
+
+    def _auto_weld_tweak(self, context, _event, source):
+        if source is None or source >= len(self.points):
+            return source
+        if not context.scene.formforge_quad_auto_weld:
+            return source
+        tolerance = context.scene.formforge_quad_weld_tolerance
+        coord = view3d_utils.location_3d_to_region_2d(
+            context.region, context.region_data, Vector(self.points[source])
+        )
+        if coord is None:
+            return source
+        best, target = tolerance, None
+        for index, point in enumerate(self.points):
+            if index == source:
+                continue
+            projected = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(point)
+            )
+            if projected is None:
+                continue
+            distance = (projected - coord).length
+            if distance < best:
+                best, target = distance, index
+        if target is not None:
+            # Tweak already pushed one undo state on mouse press, so movement
+            # and auto-weld remain a single Maya-style undoable stroke.
+            welded = self._weld_vertex(source, target, push_undo=False)
+            self.report({"INFO"}, "Quad Draw vertices auto-welded")
+            log_event(
+                "INFO", "Quad Draw auto-weld", source=source,
+                target=target, tolerance=tolerance,
+            )
+            return welded
+        return source
+
+    def _face_under_cursor(self, context, event):
+        point = Vector((event.mouse_region_x, event.mouse_region_y))
+        for face_index, face in reversed(list(enumerate(self.faces))):
+            polygon = []
+            for vertex in face:
+                projected = view3d_utils.location_3d_to_region_2d(
+                    context.region, context.region_data, Vector(self.points[vertex])
+                )
+                if projected is None:
+                    polygon = []
+                    break
+                polygon.append(projected)
+            if len(polygon) < 3:
+                continue
+            inside = False
+            previous = len(polygon) - 1
+            for current in range(len(polygon)):
+                a, b = polygon[current], polygon[previous]
+                if ((a.y > point.y) != (b.y > point.y)) and (
+                    point.x < (b.x - a.x) * (point.y - a.y) / ((b.y - a.y) or 1e-8) + a.x
+                ):
+                    inside = not inside
+                previous = current
+            if inside:
+                return face_index
+        return None
+
+    def _cursor_inside_preview(self, context, event):
+        points, face = self._preview_indices_and_points(self.hover_location)
+        if not face:
+            return False
+        polygon = []
+        for index in face:
+            projected = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(points[index])
+            )
+            if projected is None:
+                return False
+            polygon.append(projected)
+        point = Vector((event.mouse_region_x, event.mouse_region_y))
+        inside = False
+        previous = len(polygon) - 1
+        for current in range(len(polygon)):
+            a, b = polygon[current], polygon[previous]
+            if ((a.y > point.y) != (b.y > point.y)) and (
+                point.x < (b.x - a.x) * (point.y - a.y) / ((b.y - a.y) or 1e-8) + a.x
+            ):
+                inside = not inside
+            previous = current
+        return inside
+
+    def _project_to_surface(self, _context, world_point):
+        location, normal, _face, _distance = self.surface_bvh.find_nearest(
+            self.target_inverse @ Vector(world_point)
+        )
+        if location is None:
+            return tuple(world_point)
+        point = self.target_matrix @ location
+        world_normal = (self.target_matrix.to_3x3() @ normal).normalized()
+        return tuple(point + world_normal * 0.002)
+
+    def _delete_vertex(self, index):
+        self._push_undo()
+        self.faces = [face for face in self.faces if index not in face]
+        self.points.pop(index)
+        self.faces = [
+            tuple(vertex - (vertex > index) for vertex in face) for face in self.faces
+        ]
+        self.pending = [
+            vertex - (vertex > index) for vertex in self.pending if vertex != index
+        ]
+        if self.last_edge and index in self.last_edge:
+            self.last_edge = None
+        elif self.last_edge:
+            self.last_edge = tuple(vertex - (vertex > index) for vertex in self.last_edge)
+        self._sync_mesh()
+
+    def _prune_unused_vertices(self):
+        used = set(self.pending)
+        for face in self.faces:
+            used.update(face)
+        mapping, points = {}, []
+        for old_index, point in enumerate(self.points):
+            if old_index in used:
+                mapping[old_index] = len(points)
+                points.append(point)
+        self.points = points
+        self.faces = [tuple(mapping[index] for index in face) for face in self.faces]
+        self.pending = [mapping[index] for index in self.pending if index in mapping]
+        self.last_edge = None
+
+    def _delete_edge_component(self, edge):
+        self._push_undo()
+        key = set(edge)
+        incident = []
+        for face_index, face in enumerate(self.faces):
+            if key in [
+                {face[index], face[(index + 1) % len(face)]}
+                for index in range(len(face))
+            ]:
+                incident.append(face_index)
+        if len(incident) == 2:
+            # Maya-style internal edge deletion dissolves the edge and retains
+            # the surrounding surface as one polygon.
+            boundary = []
+            counts = {}
+            for face_index in incident:
+                face = self.faces[face_index]
+                for index, vertex in enumerate(face):
+                    candidate = (vertex, face[(index + 1) % len(face)])
+                    edge_key = frozenset(candidate)
+                    counts[edge_key] = counts.get(edge_key, 0) + 1
+            boundary_edges = [tuple(item) for item, count in counts.items() if count == 1]
+            if boundary_edges:
+                first_boundary = boundary_edges.pop(0)
+                boundary = [first_boundary[0], first_boundary[1]]
+                while boundary_edges:
+                    current = boundary[-1]
+                    found = next(
+                        (item for item in boundary_edges if current in item), None
+                    )
+                    if found is None:
+                        break
+                    boundary.append(found[1] if found[0] == current else found[0])
+                    boundary_edges.remove(found)
+                if len(boundary) > 2 and boundary[-1] == boundary[0]:
+                    boundary.pop()
+            self.faces = [
+                face for index, face in enumerate(self.faces)
+                if index not in incident
+            ]
+            if len(boundary) >= 3:
+                self.faces.append(tuple(boundary))
+        elif len(incident) == 1:
+            # A border edge has only one incident polygon; deleting it removes
+            # that border polygon and then prunes orphaned points.
+            self.faces.pop(incident[0])
+        else:
+            self.undo_history.pop()
+            return
+        self._prune_unused_vertices()
+        self._sync_mesh()
+
+    def _delete_face_component(self, face_index):
+        self._push_undo()
+        self.faces.pop(face_index)
+        self._prune_unused_vertices()
+        self._sync_mesh()
+
+    def _update_delete_hover(self, context, event):
+        vertex = self._nearest_vertex(context, event, radius=18.0)
+        if vertex is not None:
+            self.delete_hover_kind, self.delete_hover_data = "VERTEX", vertex
+            return
+        edge = self._nearest_edge(context, event, radius=22.0)
+        if edge is not None:
+            self.delete_hover_kind, self.delete_hover_data = "EDGE", tuple(edge)
+            return
+        face_index = self._face_under_cursor(context, event)
+        if face_index is not None:
+            self.delete_hover_kind, self.delete_hover_data = "FACE", face_index
+            return
+        self.delete_hover_kind = None
+        self.delete_hover_data = None
+
+    def _delete_hovered_component(self):
+        if self.delete_hover_kind == "VERTEX":
+            self._delete_vertex(self.delete_hover_data)
+        elif self.delete_hover_kind == "EDGE":
+            self._delete_edge_component(self.delete_hover_data)
+        elif self.delete_hover_kind == "FACE":
+            self._delete_face_component(self.delete_hover_data)
+        else:
+            return False
+        log_event("INFO", "Quad Draw component deleted", kind=self.delete_hover_kind)
+        self.delete_hover_kind = None
+        self.delete_hover_data = None
+        return True
+
+    def _trace_face_loop(self, edge):
+        """Return ordered quads crossed by an edge-loop seed."""
+        seed = frozenset(edge)
+        edge_faces = {}
+        for face_index, face in enumerate(self.faces):
+            for position, vertex in enumerate(face):
+                key = frozenset((vertex, face[(position + 1) % len(face)]))
+                edge_faces.setdefault(key, []).append(face_index)
+
+        seed_faces = [
+            face_index for face_index in edge_faces.get(seed, ())
+            if len(self.faces[face_index]) == 4
+        ]
+        if not seed_faces or len(edge_faces.get(seed, ())) > 2:
+            return {}
+
+        # Each quad is entered through one edge and exited through the opposite
+        # edge. Starting from all incident quads traverses both directions.
+        strip = {}
+        queue = [(face_index, seed) for face_index in seed_faces]
+        while queue:
+            face_index, incoming = queue.pop(0)
+            if face_index in strip:
+                continue
+            face = self.faces[face_index]
+            if len(face) != 4:
+                continue
+            ordered = None
+            for offset in range(4):
+                rotated = list(face[offset:] + face[:offset])
+                if frozenset((rotated[0], rotated[1])) == incoming:
+                    ordered = rotated
+                    break
+            if ordered is None:
+                continue
+            strip[face_index] = ordered
+            opposite = frozenset((ordered[2], ordered[3]))
+            adjacent = edge_faces.get(opposite, ())
+            if len(adjacent) <= 2:
+                for next_face in adjacent:
+                    if (
+                        next_face != face_index
+                        and next_face not in strip
+                        and len(self.faces[next_face]) == 4
+                    ):
+                        queue.append((next_face, opposite))
+
+        return strip
+
+    def _insert_face_loop(self, context, edge, factor=0.5):
+        """Insert a complete edge loop and return data used by interactive slide."""
+        strip = self._trace_face_loop(edge)
+        if not strip:
+            self.report({"INFO"}, "Edge loop requires a manifold quad strip")
+            return None
+        self._push_undo()
+        midpoint_indices = {}
+        slide_edges = {}
+
+        def midpoint_for(edge_key):
+            if edge_key not in midpoint_indices:
+                first, second = tuple(edge_key)
+                location = self._project_to_surface(
+                    context,
+                    Vector(self.points[first]).lerp(Vector(self.points[second]), factor),
+                )
+                midpoint_indices[edge_key] = len(self.points)
+                self.points.append(tuple(location))
+                slide_edges[midpoint_indices[edge_key]] = (first, second)
+            return midpoint_indices[edge_key]
+
+        replacements = {}
+        added_faces = []
+        for face_index, ordered in strip.items():
+            a, b, c, d = ordered
+            midpoint_ab = midpoint_for(frozenset((a, b)))
+            midpoint_cd = midpoint_for(frozenset((c, d)))
+            replacements[face_index] = (a, midpoint_ab, midpoint_cd, d)
+            added_faces.append((midpoint_ab, b, c, midpoint_cd))
+
+        for face_index, replacement in replacements.items():
+            self.faces[face_index] = replacement
+        self.faces.extend(added_faces)
+        self.last_edge = None
+        self._sync_mesh()
+        self.report({"INFO"}, f"Inserted edge loop across {len(strip)} quads")
+        log_event(
+            "INFO", "Quad Draw edge loop inserted",
+            faces=len(strip), new_vertices=len(midpoint_indices),
+        )
+        return slide_edges
+
+    def _update_loop_preview(self, context, event):
+        self.loop_preview_segments = []
+        if not event.ctrl or event.shift or self.loop_slide_active:
+            return
+        edge = self._nearest_edge(context, event, radius=22.0)
+        strip = self._trace_face_loop(edge) if edge is not None else {}
+        for ordered in strip.values():
+            a, b, c, d = ordered
+            first = self._project_to_surface(
+                context, (Vector(self.points[a]) + Vector(self.points[b])) * 0.5
+            )
+            second = self._project_to_surface(
+                context, (Vector(self.points[c]) + Vector(self.points[d])) * 0.5
+            )
+            self.loop_preview_segments.append((first, second))
+
+    def _begin_loop_slide(self, context, event):
+        edge = self._nearest_edge(context, event, radius=22.0)
+        if edge is None:
+            return False
+        slide_edges = self._insert_face_loop(context, edge)
+        if not slide_edges:
+            return False
+        self.loop_slide_active = True
+        self.loop_slide_start_x = event.mouse_region_x
+        self.loop_slide_factor = 0.5
+        self.loop_slide_edges = slide_edges
+        self.loop_preview_segments = []
+        context.workspace.status_text_set(
+            "Quad Draw Edge Loop: drag to slide, release LMB to commit"
+        )
+        return True
+
+    def _slide_edge_loop(self, context, event):
+        factor = max(
+            0.01,
+            min(0.99, 0.5 + (event.mouse_region_x - self.loop_slide_start_x) / 300.0),
+        )
+        self.loop_slide_factor = factor
+        for vertex, (first, second) in self.loop_slide_edges.items():
+            self.points[vertex] = self._project_to_surface(
+                context,
+                Vector(self.points[first]).lerp(Vector(self.points[second]), factor),
+            )
+        self._sync_mesh()
+
+    def _relax_vertex(self, context, index):
+        neighbors = set()
+        for face in self.faces:
+            if index not in face:
+                continue
+            position = face.index(index)
+            neighbors.add(face[position - 1])
+            neighbors.add(face[(position + 1) % len(face)])
+        if not neighbors:
+            return
+        average = sum((Vector(self.points[i]) for i in neighbors), Vector()) / len(neighbors)
+        relaxed = Vector(self.points[index]).lerp(average, 0.22)
+        self.points[index] = self._project_to_surface(context, relaxed)
+        self._sync_mesh()
+
+    def _vertex_adjacency(self):
+        adjacency = {index: set() for index in range(len(self.points))}
+        for face in self.faces:
+            for position, vertex in enumerate(face):
+                adjacency[vertex].add(face[position - 1])
+                adjacency[vertex].add(face[(position + 1) % len(face)])
+        return adjacency
+
+    def _component_indices(self, context, event):
+        """Return the hovered component as topology seed vertices."""
+        vertex = self._nearest_vertex(context, event, radius=18.0)
+        if vertex is not None:
+            return "VERTEX", [vertex]
+        edge = self._nearest_edge(context, event, radius=14.0)
+        if edge is not None:
+            return "EDGE", list(edge)
+        face_index = self._face_under_cursor(context, event)
+        if face_index is not None:
+            return "FACE", list(dict.fromkeys(self.faces[face_index]))
+        return None, []
+
+    def _soft_weights(self, context, seeds):
+        """Build Maya-like connected falloff weights in topology-ring space."""
+        seeds = list(dict.fromkeys(seeds))
+        if not seeds:
+            return {}
+        if not context.scene.formforge_quad_soft_selection:
+            return {index: 1.0 for index in seeds}
+        radius = max(1, context.scene.formforge_quad_soft_radius)
+        adjacency = self._vertex_adjacency()
+        distance = {index: 0 for index in seeds}
+        frontier = list(seeds)
+        while frontier:
+            current = frontier.pop(0)
+            if distance[current] >= radius:
+                continue
+            for neighbor in adjacency.get(current, ()):
+                if neighbor not in distance:
+                    distance[neighbor] = distance[current] + 1
+                    frontier.append(neighbor)
+        # Smoothstep falloff reaches zero just outside the configured rings.
+        weights = {}
+        for index, rings in distance.items():
+            factor = max(0.0, 1.0 - (rings / (radius + 1.0)))
+            weights[index] = factor * factor * (3.0 - 2.0 * factor)
+        return weights
+
+    def _relax_weighted(self, context):
+        if not self.relax_weights:
+            return
+        adjacency = self._vertex_adjacency()
+        source = [Vector(point) for point in self.points]
+        strength = context.scene.formforge_quad_relax_strength
+        updates = {}
+        for index, weight in self.relax_weights.items():
+            neighbors = adjacency.get(index, ())
+            if not neighbors:
+                continue
+            average = sum((source[i] for i in neighbors), Vector()) / len(neighbors)
+            relaxed = source[index].lerp(average, strength * weight)
+            updates[index] = self._project_to_surface(context, relaxed)
+        for index, point in updates.items():
+            self.points[index] = point
+        if updates:
+            self._sync_mesh()
+
+    def _begin_relax(self, context, event):
+        kind, seeds = self._component_indices(context, event)
+        if not seeds:
+            return False
+        self._push_undo()
+        self.relax_active = True
+        self.relax_index = seeds[0] if len(seeds) == 1 else None
+        self.relax_weights = self._soft_weights(context, seeds)
+        self.tweak_kind = kind
+        self._relax_weighted(context)
+        state = "Soft" if context.scene.formforge_quad_soft_selection else "Local"
+        context.workspace.status_text_set(
+            f"Quad Draw Relax ({state}): Shift+LMB drag; B toggles soft selection"
+        )
+        return True
+
+    def _end_relax(self, context):
+        self.relax_active = False
+        self.relax_index = None
+        self.relax_weights = {}
+        self.tweak_kind = None
+        context.workspace.status_text_set(
+            "Quad Draw: B soft select | Shift+LMB relax | LMB/MMB tweak | Ctrl+Shift+LMB delete"
+        )
+
+    def _begin_component_tweak(self, context, event):
+        """Choose a Quad Draw vertex, edge or face using Maya-style priority."""
+        kind, seeds = self._component_indices(context, event)
+        if not seeds:
+            return False
+        weights = self._soft_weights(context, seeds)
+        indices = list(weights)
+        location = self._surface_hit(context, event)
+        if location is None:
+            return False
+        self._push_undo()
+        self.tweak_kind = kind
+        self.tweak_indices = indices
+        self.tweak_index = seeds[0] if len(seeds) == 1 else None
+        self.tweak_seed_indices = seeds
+        self.tweak_weights = weights
+        self.tweak_anchor = Vector(location)
+        self.tweak_original = {
+            index: Vector(self.points[index]).copy() for index in indices
+        }
+        context.workspace.status_text_set(
+            f"Quad Draw Tweak {kind.title()}: MMB drag across the live surface"
+        )
+        return True
+
+    def _update_component_hover(self, context, event):
+        """Cache the editable component beneath the pointer for feedback/click-drag."""
+        self.component_hover_kind = None
+        self.component_hover_data = None
+        self.hover_soft_weights = {}
+        vertex = self._nearest_vertex(context, event, radius=18.0)
+        if vertex is not None:
+            self.component_hover_kind, self.component_hover_data = "VERTEX", vertex
+        else:
+            edge = self._nearest_edge(context, event, radius=16.0)
+            if edge is not None:
+                self.component_hover_kind, self.component_hover_data = "EDGE", tuple(edge)
+            else:
+                face_index = self._face_under_cursor(context, event)
+                if face_index is not None:
+                    self.component_hover_kind, self.component_hover_data = "FACE", face_index
+        if context.scene.formforge_quad_soft_selection and self.component_hover_kind:
+            if self.component_hover_kind == "VERTEX":
+                seeds = [self.component_hover_data]
+            elif self.component_hover_kind == "EDGE":
+                seeds = list(self.component_hover_data)
+            else:
+                seeds = list(dict.fromkeys(self.faces[self.component_hover_data]))
+            self.hover_soft_weights = self._soft_weights(context, seeds)
+
+    def _clear_component_tweak(self, context):
+        self.tweak_index = None
+        self.tweak_indices = []
+        self.tweak_kind = None
+        self.tweak_anchor = None
+        self.tweak_original = {}
+        self.tweak_seed_indices = []
+        self.tweak_weights = {}
+        context.workspace.status_text_set(
+            "Quad Draw: click dots | Shift-hover preview/Shift+LMB commit | B soft select | Tab extend | LMB/MMB tweak"
+        )
+
+    def _add_dot(self, location):
+        maximum = 4
+        if len(self.pending) >= maximum:
+            self.report({"INFO"}, "Shift+Left Click to commit the preview before adding more dots")
+            return
+        self._push_undo()
+        self.points.append(tuple(location))
+        self.pending.append(len(self.points) - 1)
+        self._sync_mesh()
+
+    def _boundary_graph(self):
+        """Return manifold border connectivity for Maya-style face inference."""
+        usage = {}
+        for face in self.faces:
+            for index in range(len(face)):
+                edge = tuple(sorted((face[index], face[(index + 1) % len(face)])))
+                usage[edge] = usage.get(edge, 0) + 1
+        graph = {}
+        for (a, b), count in usage.items():
+            if count != 1:
+                continue
+            graph.setdefault(a, set()).add(b)
+            graph.setdefault(b, set()).add(a)
+        return graph, usage
+
+    @staticmethod
+    def _segments_cross(a, b, c, d):
+        def side(p, q, r):
+            return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+        ab_c, ab_d = side(a, b, c), side(a, b, d)
+        cd_a, cd_b = side(c, d, a), side(c, d, b)
+        return ab_c * ab_d < -1e-5 and cd_a * cd_b < -1e-5
+
+    def _candidate_screen_polygon(self, context, face):
+        polygon = []
+        for index in face:
+            projected = view3d_utils.location_3d_to_region_2d(
+                context.region, context.region_data, Vector(self.points[index])
+            )
+            if projected is None:
+                return None
+            polygon.append(projected)
+        if len(polygon) == 4 and (
+            self._segments_cross(polygon[0], polygon[1], polygon[2], polygon[3])
+            or self._segments_cross(polygon[1], polygon[2], polygon[3], polygon[0])
+        ):
+            return None
+        return polygon
+
+    @staticmethod
+    def _point_inside_polygon(point, polygon):
+        inside = False
+        previous = len(polygon) - 1
+        for current in range(len(polygon)):
+            a, b = polygon[current], polygon[previous]
+            if ((a.y > point.y) != (b.y > point.y)) and (
+                point.x < (b.x - a.x) * (point.y - a.y) / ((b.y - a.y) or 1e-8) + a.x
+            ):
+                inside = not inside
+            previous = current
+        return inside
+
+    def _valid_preview_candidate(self, face, usage):
+        if len(face) not in {3, 4} or len(set(face)) != len(face):
+            return False
+        if any(set(existing) == set(face) for existing in self.faces):
+            return False
+        for index in range(len(face)):
+            edge = tuple(sorted((face[index], face[(index + 1) % len(face)])))
+            if usage.get(edge, 0) >= 2:
+                return False
+        return True
+
+    def _update_face_preview(self, context, event):
+        """Resolve the quad under Shift-hover from dots plus border vertices."""
+        self.preview_face = None
+        if not event.shift or event.ctrl or not self.pending:
+            return
+        pending = list(self.pending)
+        graph, usage = self._boundary_graph()
+        candidates = []
+
+        # A first polygon is composed only from deliberately placed dots.
+        if not self.faces:
+            if len(pending) == 4:
+                candidates.append(tuple(pending))
+            elif len(pending) == 3:
+                candidates.append(tuple(pending))
+        else:
+            # Existing border edge + two new dots.
+            if len(pending) >= 2:
+                p0, p1 = pending[-2:]
+                for a, neighbours in graph.items():
+                    for b in neighbours:
+                        if a < b:
+                            candidates.extend(((a, b, p1, p0), (b, a, p1, p0)))
+
+            # Three connected border vertices + one new dot. This is the
+            # corner/opening case requested by Maya Quad Draw users.
+            if len(pending) == 1:
+                point = pending[0]
+                for middle, neighbours in graph.items():
+                    ordered = list(neighbours)
+                    for first_index, first in enumerate(ordered):
+                        for last in ordered[first_index + 1:]:
+                            candidates.extend(
+                                ((first, middle, last, point), (last, middle, first, point))
+                            )
+
+        cursor = Vector((event.mouse_region_x, event.mouse_region_y))
+        ranked = []
+        for face in candidates:
+            if not self._valid_preview_candidate(face, usage):
+                continue
+            polygon = self._candidate_screen_polygon(context, face)
+            if polygon is None or not self._point_inside_polygon(cursor, polygon):
+                continue
+            centroid = sum(polygon, Vector((0.0, 0.0))) / len(polygon)
+            # Prefer quads, then the region whose centre is nearest the cursor.
+            ranked.append((0 if len(face) == 4 else 1, (centroid - cursor).length, face))
+        if ranked:
+            self.preview_face = min(ranked, key=lambda item: (item[0], item[1]))[2]
+
+    def _preview_indices_and_points(self, hover=None):
+        """Return only the candidate selected by Shift-hover."""
+        return list(self.points), tuple(self.preview_face) if self.preview_face else None
+
+    def _commit_preview(self, context, hover=None):
+        preview_points, face = self._preview_indices_and_points(hover)
+        if face is None:
+            self.report({"INFO"}, "Hold Shift and hover inside a valid 3- or 4-point region")
+            return False
+        self._push_undo()
+        face = self._orient_face(face)
+        self.faces.append(face)
+        # A commit always returns to Idle. The next extension edge must be
+        # explicitly chosen by hovering and clicking a boundary edge.
+        self.last_edge = None
+        self.hover_edge = None
+        used_pending = set(face).intersection(self.pending)
+        self.pending = [index for index in self.pending if index not in used_pending]
+        self.preview_face = None
+        self._sync_mesh()
+        context.area.tag_redraw()
+        log_event("INFO", "Quad Draw face committed", sides=len(face))
+        return True
+
+    def _draw_preview(self):
+        try:
+            points, face = self._preview_indices_and_points(self.hover_location)
+            shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+            gpu.state.blend_set("ALPHA")
+            gpu.state.depth_test_set("LESS_EQUAL")
+            gpu.state.point_size_set(7.0)
+            if self.points:
+                batch = batch_for_shader(shader, "POINTS", {"pos": self.points})
+                shader.bind()
+                shader.uniform_float("color", (0.1, 0.95, 0.75, 1.0))
+                batch.draw(shader)
+            if self.stroke_guide or self.stroke_points:
+                gpu.state.line_width_set(5.0)
+                for stroke, color in (
+                    (self.stroke_guide, (1.0, 0.55, 0.05, 0.95)),
+                    (self.stroke_points, (0.15, 1.0, 0.4, 1.0)),
+                ):
+                    if stroke and len(stroke) >= 2:
+                        coords = []
+                        for start, end in zip(stroke, stroke[1:]):
+                            coords.extend((start, end))
+                        batch = batch_for_shader(shader, "LINES", {"pos": coords})
+                        shader.bind()
+                        shader.uniform_float("color", color)
+                        batch.draw(shader)
+            if self.hover_vertex is not None and self.hover_vertex < len(self.points):
+                gpu.state.point_size_set(13.0)
+                batch = batch_for_shader(
+                    shader, "POINTS", {"pos": [self.points[self.hover_vertex]]}
+                )
+                shader.bind()
+                shader.uniform_float("color", (1.0, 0.55, 0.08, 1.0))
+                batch.draw(shader)
+            # Maya-like soft-selection feedback. Draw the complete connected
+            # influence before a tweak begins, with warm seed colours fading
+            # into cool outer-ring colours.
+            influence = self.tweak_weights or self.relax_weights or self.hover_soft_weights
+            active_scene = getattr(bpy.context, "scene", None)
+            if influence and active_scene and active_scene.formforge_quad_soft_selection:
+                for minimum, maximum, color, size in (
+                    (0.75, 1.01, (1.0, 0.32, 0.02, 1.0), 12.0),
+                    (0.40, 0.75, (1.0, 0.82, 0.04, 0.95), 10.0),
+                    (0.0, 0.40, (0.1, 0.65, 1.0, 0.8), 8.0),
+                ):
+                    influenced_points = [
+                        self.points[index] for index, weight in influence.items()
+                        if minimum < weight <= maximum and index < len(self.points)
+                    ]
+                    if influenced_points:
+                        gpu.state.point_size_set(size)
+                        batch = batch_for_shader(shader, "POINTS", {"pos": influenced_points})
+                        shader.bind()
+                        shader.uniform_float("color", color)
+                        batch.draw(shader)
+            if self.component_hover_kind == "EDGE" and not self.tweak_indices:
+                a, b = self.component_hover_data
+                gpu.state.line_width_set(5.0)
+                batch = batch_for_shader(
+                    shader, "LINES", {"pos": [self.points[a], self.points[b]]}
+                )
+                shader.bind()
+                shader.uniform_float("color", (0.0, 0.95, 1.0, 1.0))
+                batch.draw(shader)
+            elif self.component_hover_kind == "FACE" and not self.tweak_indices:
+                hover_face = self.faces[self.component_hover_data]
+                coords = [self.points[index] for index in hover_face]
+                triangles = []
+                for index in range(1, len(coords) - 1):
+                    triangles.extend((coords[0], coords[index], coords[index + 1]))
+                batch = batch_for_shader(shader, "TRIS", {"pos": triangles})
+                shader.bind()
+                shader.uniform_float("color", (0.0, 0.75, 0.9, 0.22))
+                batch.draw(shader)
+            if face:
+                coords = [points[index] for index in face]
+                triangles = []
+                for index in range(1, len(coords) - 1):
+                    triangles.extend((coords[0], coords[index], coords[index + 1]))
+                batch = batch_for_shader(shader, "TRIS", {"pos": triangles})
+                shader.bind()
+                shader.uniform_float("color", (0.05, 0.75, 0.85, 0.28))
+                batch.draw(shader)
+                line_coords = []
+                for index, point in enumerate(coords):
+                    line_coords.extend((point, coords[(index + 1) % len(coords)]))
+                batch = batch_for_shader(shader, "LINES", {"pos": line_coords})
+                shader.uniform_float("color", (0.15, 1.0, 0.85, 1.0))
+                batch.draw(shader)
+            if self.extend_chain is not None and self.extend_points is not None:
+                pair_count = len(self.extend_chain) if self.extend_closed else len(self.extend_chain) - 1
+                triangles, line_coords = [], []
+                for index in range(pair_count):
+                    next_index = (index + 1) % len(self.extend_chain)
+                    coords = [
+                        self.points[self.extend_chain[index]],
+                        self.points[self.extend_chain[next_index]],
+                        self.extend_points[next_index],
+                        self.extend_points[index],
+                    ]
+                    triangles.extend((coords[0], coords[1], coords[2], coords[0], coords[2], coords[3]))
+                    for corner, point in enumerate(coords):
+                        line_coords.extend((point, coords[(corner + 1) % 4]))
+                if triangles:
+                    batch = batch_for_shader(shader, "TRIS", {"pos": triangles})
+                    shader.bind()
+                    shader.uniform_float("color", (1.0, 0.48, 0.05, 0.3))
+                    batch.draw(shader)
+                    batch = batch_for_shader(shader, "LINES", {"pos": line_coords})
+                    shader.uniform_float("color", (1.0, 0.62, 0.12, 1.0))
+                    batch.draw(shader)
+            highlighted = self.last_edge or self.hover_edge
+            if self.loop_preview_segments:
+                gpu.state.line_width_set(4.0)
+                coords = []
+                for start, end in self.loop_preview_segments:
+                    coords.extend((start, end))
+                batch = batch_for_shader(shader, "LINES", {"pos": coords})
+                shader.bind()
+                shader.uniform_float("color", (0.1, 0.95, 0.35, 1.0))
+                batch.draw(shader)
+            if highlighted:
+                coords = [self.points[highlighted[0]], self.points[highlighted[1]]]
+                gpu.state.line_width_set(4.0)
+                batch = batch_for_shader(shader, "LINES", {"pos": coords})
+                shader.bind()
+                shader.uniform_float("color", (1.0, 0.55, 0.08, 1.0))
+                batch.draw(shader)
+            if self.delete_hover_kind == "VERTEX":
+                gpu.state.point_size_set(16.0)
+                batch = batch_for_shader(
+                    shader, "POINTS",
+                    {"pos": [self.points[self.delete_hover_data]]},
+                )
+                shader.bind()
+                shader.uniform_float("color", (1.0, 0.04, 0.02, 1.0))
+                batch.draw(shader)
+            elif self.delete_hover_kind == "EDGE":
+                a, b = self.delete_hover_data
+                gpu.state.line_width_set(6.0)
+                batch = batch_for_shader(
+                    shader, "LINES", {"pos": [self.points[a], self.points[b]]}
+                )
+                shader.bind()
+                shader.uniform_float("color", (1.0, 0.04, 0.02, 1.0))
+                batch.draw(shader)
+            elif self.delete_hover_kind == "FACE":
+                delete_face = self.faces[self.delete_hover_data]
+                coords = [self.points[index] for index in delete_face]
+                triangles = []
+                for index in range(1, len(coords) - 1):
+                    triangles.extend((coords[0], coords[index], coords[index + 1]))
+                batch = batch_for_shader(shader, "TRIS", {"pos": triangles})
+                shader.bind()
+                shader.uniform_float("color", (1.0, 0.03, 0.01, 0.52))
+                batch.draw(shader)
+        except Exception:
+            # Drawing must never terminate or destabilize the modal tool.
+            pass
+        finally:
+            gpu.state.point_size_set(1.0)
+            gpu.state.line_width_set(1.0)
+            gpu.state.depth_test_set("NONE")
+            gpu.state.blend_set("NONE")
+
+    def _cleanup(self, context, delete_object=False):
+        global _ACTIVE_QUAD_DRAW
+        if getattr(self, "cleaned", False):
+            return
+        self.cleaned = True
+        if _ACTIVE_QUAD_DRAW is self:
+            _ACTIVE_QUAD_DRAW = None
+        if (
+            delete_object and not getattr(self, "created_retopo", True)
+            and getattr(self, "symmetry_modifier_added", False)
+            and getattr(self, "symmetry_modifier", None)
+        ):
+            try:
+                self.retopo.modifiers.remove(self.symmetry_modifier)
+            except Exception:
+                pass
+        try:
+            if getattr(self, "previous_color_type", None):
+                context.space_data.shading.color_type = self.previous_color_type
+        except Exception:
+            pass
+        try:
+            if getattr(self, "retopo", None) and not self.created_retopo:
+                self.retopo.color = self.previous_retopo_color
+                self.retopo.show_wire = self.previous_retopo_show_wire
+                self.retopo.show_all_edges = self.previous_retopo_all_edges
+        except Exception:
+            pass
+        try:
+            context.window.cursor_modal_restore()
+        except Exception:
+            pass
+        try:
+            context.workspace.status_text_set(None)
+        except Exception:
+            pass
+        handle = getattr(self, "draw_handle", None)
+        if handle is not None:
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(handle, "WINDOW")
+            except Exception:
+                pass
+            self.draw_handle = None
+        if delete_object and getattr(self, "retopo", None):
+            if self.created_retopo:
+                mesh = self.retopo.data
+                bpy.data.objects.remove(self.retopo, do_unlink=True)
+                if mesh and mesh.users == 0:
+                    bpy.data.meshes.remove(mesh)
+            elif getattr(self, "backup_mesh", None):
+                edited_mesh = self.retopo.data
+                self.retopo.data = self.backup_mesh
+                self.retopo.matrix_world = self.original_matrix
+                if edited_mesh.users == 0:
+                    bpy.data.meshes.remove(edited_mesh)
+
+    def _finish(self, context):
+        self._cleanup(context)
+        context.view_layer.objects.active = self.retopo
+        self.retopo.select_set(True)
+        # Every point is already committed in world space by Quad Draw's BVH
+        # projection.  Keeping a Shrinkwrap modifier after the modal session
+        # made the completed mesh continue following the Live source after a
+        # save/reopen and prevented ordinary Maya-style object transforms.
+        # Maya Quad Draw leaves clean topology with no construction history, so
+        # the projection relationship ends with the tool session.
+        symmetry_baked, removed_links = _finish_live_session(
+            context, self.retopo, self.target
+        )
+        if getattr(self, "backup_mesh", None) and self.backup_mesh.users == 0:
+            bpy.data.meshes.remove(self.backup_mesh)
+            self.backup_mesh = None
+        log_event(
+            "INFO",
+            "Quad Draw completed",
+            vertices=len(self.points),
+            faces=len(self.faces),
+            target=self.target.name,
+            live_links_removed=removed_links,
+            symmetry_baked=symmetry_baked,
+        )
+
+
+    def _sync_quad_symmetry(self, context):
+        """Keep the Quad Draw Mirror modifier in sync while modal is running."""
+        enabled = bool(context.scene.formforge_quad_symmetry)
+        modifier = self.retopo.modifiers.get("FormForge Quad Draw Symmetry")
+        if enabled and modifier is None:
+            modifier = self.retopo.modifiers.new(
+                "FormForge Quad Draw Symmetry", "MIRROR"
+            )
+            self.symmetry_modifier_added = True
+        if modifier is None:
+            self.symmetry_modifier = None
+            return
+
+        axis_index = "XYZ".index(context.scene.formforge_quad_symmetry_axis)
+        modifier.use_axis = (False, False, False)
+        modifier.use_axis[axis_index] = True
+        modifier.use_clip = True
+        modifier.use_mirror_merge = True
+        modifier.merge_threshold = 0.001
+        modifier.mirror_object = self.target
+        modifier.show_viewport = enabled
+        modifier.show_render = enabled
+        self.symmetry_modifier = modifier
+
+    def _modal_impl(self, context, event):
+        # Quad Draw is a viewport tool, not a window-wide input grabber.
+        # Let headers, sidebars, popovers, menus and other editors receive
+        # their own events.  In particular this allows Clear Dots and the
+        # Maya-style shelf to remain usable while the modal tool is active.
+        source_area = getattr(self, "source_area", None)
+        source_region = getattr(self, "source_region", None)
+        if source_area is None or source_region is None:
+            return {"PASS_THROUGH"}
+        if context.area is None or context.area.as_pointer() != self.source_area_pointer:
+            return {"PASS_THROUGH"}
+        if context.region is not None and context.region.type != "WINDOW":
+            return {"PASS_THROUGH"}
+        if not (
+            source_region.x <= event.mouse_x < source_region.x + source_region.width
+            and source_region.y <= event.mouse_y < source_region.y + source_region.height
+        ):
+            return {"PASS_THROUGH"}
+        # Blender's toolbar, sidebar, asset shelf and header regions may overlap
+        # the WINDOW region in screen coordinates.  Exclude their real bounds,
+        # otherwise Quad Draw can swallow buttons even though the event appears
+        # to originate in the viewport window.
+        for region in source_area.regions:
+            if region == source_region or region.type == "WINDOW":
+                continue
+            if (
+                region.width > 1
+                and region.height > 1
+                and region.x <= event.mouse_x < region.x + region.width
+                and region.y <= event.mouse_y < region.y + region.height
+            ):
+                return {"PASS_THROUGH"}
+
+        # Symmetry may be changed from the options pie/sidebar after Quad Draw
+        # starts.  The old implementation sampled it only during invoke.
+        self._sync_quad_symmetry(context)
+        if self.clear_request_seen != context.scene.formforge_quad_clear_request:
+            self.clear_request_seen = context.scene.formforge_quad_clear_request
+            self.pending = []
+            self.preview_face = None
+            self.stroke_guide = None
+            self.stroke_points = []
+            self.stroke_screen_points = []
+            self.last_edge = None
+            self.report({"INFO"}, "Pending dots and guide cleared")
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if event.type in {"ONE", "NUMPAD_1", "TWO", "NUMPAD_2", "THREE", "NUMPAD_3"} and event.value == "PRESS":
+            mode = (
+                "DOTS" if event.type in {"ONE", "NUMPAD_1"}
+                else "STROKES" if event.type in {"TWO", "NUMPAD_2"}
+                else "CONTOURS"
+            )
+            context.scene.formforge_quad_creation_mode = mode
+            self.stroke_active = False
+            self.stroke_points = []
+            self.stroke_screen_points = []
+            if mode != "STROKES":
+                self.stroke_guide = None
+            if mode != "CONTOURS":
+                self.last_contour = None
+            self.report({"INFO"}, f"Quad Draw creation mode: {mode.title()}")
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if event.type == "BACK_SPACE" and event.value == "PRESS":
+            if self.pending:
+                self.pending = []
+                self.preview_face = None
+                self.report({"INFO"}, "Pending dots cleared")
+            elif self.stroke_guide is not None:
+                self.stroke_guide = None
+                self.report({"INFO"}, "Stored guide cleared")
+            elif self.last_contour is not None:
+                self.last_contour = None
+                self.report({"INFO"}, "Contour bridge chain cleared")
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        # Maya-style camera navigation remains available while Quad Draw owns
+        # the modeling clicks. Alt+LMB/MMB/RMB orbit/pan/zoom; wheel, trackpad
+        # and 3D-mouse events are also handed back to the viewport.
+        if event.type == "Q" and event.value == "PRESS":
+            self._finish(context)
+            try:
+                bpy.ops.wm.tool_set_by_id(name="builtin.select_box")
+            except RuntimeError:
+                pass
+            log_event("INFO", "Q exited Quad Draw to Select Tool")
+            return {"FINISHED"}
+        if event.type == "B" and event.value == "PRESS":
+            self.soft_radius_key_held = True
+            self.soft_radius_adjusted = False
+            self.soft_radius_initial_state = context.scene.formforge_quad_soft_selection
+            return {"RUNNING_MODAL"}
+        if event.type == "B" and event.value == "RELEASE":
+            self.soft_radius_key_held = False
+            if not self.soft_radius_adjusted:
+                scene = context.scene
+                scene.formforge_quad_soft_selection = not self.soft_radius_initial_state
+                state = "On" if scene.formforge_quad_soft_selection else "Off"
+                self.report({"INFO"}, f"Quad Draw Soft Selection: {state}")
+                context.workspace.status_text_set(
+                    f"Quad Draw Soft Selection: {state} | B+MMB drag adjusts falloff"
+                )
+                log_event("INFO", "Quad Draw Soft Selection toggled", enabled=scene.formforge_quad_soft_selection)
+                if not scene.formforge_quad_soft_selection:
+                    self.hover_soft_weights = {}
+                context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if self.soft_radius_key_held and event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"}:
+            self.soft_radius_adjusted = True
+            delta = 1 if event.type == "WHEELUPMOUSE" else -1
+            scene = context.scene
+            scene.formforge_quad_soft_selection = True
+            scene.formforge_quad_soft_radius = max(
+                1, min(20, scene.formforge_quad_soft_radius + delta)
+            )
+            self.report({"INFO"}, f"Soft Selection Falloff: {scene.formforge_quad_soft_radius} rings")
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if event.type in {"LEFT_SHIFT", "RIGHT_SHIFT"}:
+            if event.ctrl:
+                self._update_delete_hover(context, event)
+            self._update_face_preview(context, event)
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if event.type in {"LEFT_CTRL", "RIGHT_CTRL"}:
+            if event.shift:
+                self._update_delete_hover(context, event)
+            else:
+                self._update_loop_preview(context, event)
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if (
+            (event.alt and event.type in {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE"})
+            or event.type in {
+                "WHEELUPMOUSE", "WHEELDOWNMOUSE", "WHEELINMOUSE", "WHEELOUTMOUSE",
+                "TRACKPADPAN", "TRACKPADZOOM", "MOUSEROTATE", "MOUSESMARTZOOM",
+                "NDOF_MOTION", "NDOF_BUTTON_FIT",
+            }
+        ):
+            return {"PASS_THROUGH"}
+        if event.type == "Z" and event.value == "PRESS" and event.ctrl:
+            if event.shift:
+                self._redo_step(context)
+            else:
+                self._undo_step(context)
+            return {"RUNNING_MODAL"}
+        if event.type == "TAB":
+            self.tab_extend = event.value == "PRESS"
+            if not self.tab_extend and self.extend_chain is None:
+                context.workspace.status_text_set(
+                    "Quad Draw: click dots | Shift-hover preview/Shift+LMB commit | Tab+LMB edge extend | Tab+MMB loop extend | MMB tweak | Ctrl+Z undo"
+                )
+            return {"RUNNING_MODAL"}
+        if (
+            event.type == "LEFTMOUSE" and event.value == "PRESS"
+            and event.shift and event.ctrl
+        ):
+            self._update_delete_hover(context, event)
+            if self._delete_hovered_component():
+                self.report({"INFO"}, "Quad Draw component deleted")
+            context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        if (
+            event.type == "RIGHTMOUSE" and event.value == "PRESS"
+            and event.shift and event.ctrl
+        ):
+            bpy.ops.wm.call_menu_pie(name="FORGE_MT_quad_draw_options_pie")
+            return {"RUNNING_MODAL"}
+        if (
+            event.type == "LEFTMOUSE" and event.value == "PRESS"
+            and event.shift and not event.ctrl
+        ):
+            # Shift+LMB over committed topology is Maya-style Relax. When a
+            # polygon preview is pending, the same click retains face commit.
+            if not self.pending and self._begin_relax(context, event):
+                return {"RUNNING_MODAL"}
+            self._update_face_preview(context, event)
+            self._commit_preview(context, self.hover_location)
+            return {"RUNNING_MODAL"}
+        if event.type in {"RET", "NUMPAD_ENTER", "RIGHTMOUSE"} and event.value == "PRESS":
+            self._finish(context)
+            return {"FINISHED"}
+        if event.type == "Q" and event.value == "PRESS":
+            # Maya Quad Draw exits back to the Select tool with Q. Finishing
+            # here is essential: allowing the modal operator to keep running
+            # makes the surface feel "latched" even after the user has changed
+            # tools or attempted ordinary object transforms.
+            self._finish(context)
+            try:
+                bpy.ops.wm.tool_set_by_id(name="builtin.select_box")
+            except Exception:
+                pass
+            log_event("INFO", "Quad Draw finished with Q; Select Tool restored")
+            return {"FINISHED"}
+        if event.type == "ESC" and event.value == "PRESS":
+            self._cleanup(context, delete_object=True)
+            return {"CANCELLED"}
+        if event.type == "MIDDLEMOUSE":
+            if event.value == "PRESS":
+                if self.soft_radius_key_held:
+                    context.scene.formforge_quad_soft_selection = True
+                    self.soft_radius_adjusted = True
+                    self.soft_radius_adjust_active = True
+                    self.soft_radius_start_x = event.mouse_x
+                    self.soft_radius_start_value = context.scene.formforge_quad_soft_radius
+                    context.workspace.status_text_set(
+                        "Soft Selection: drag left/right to change falloff rings"
+                    )
+                    return {"RUNNING_MODAL"}
+                if self.tab_extend:
+                    self._begin_extend(context, event, "LOOP")
+                    return {"RUNNING_MODAL"}
+                if event.shift or event.ctrl:
+                    self._begin_relax(context, event)
+                    return {"RUNNING_MODAL"}
+                self._begin_component_tweak(context, event)
+                return {"RUNNING_MODAL"}
+            elif event.value == "RELEASE":
+                if self.soft_radius_adjust_active:
+                    self.soft_radius_adjust_active = False
+                    self.report(
+                        {"INFO"},
+                        f"Soft Selection Falloff: {context.scene.formforge_quad_soft_radius} rings",
+                    )
+                    return {"RUNNING_MODAL"}
+                if self.extend_chain is not None:
+                    self._commit_extend(context)
+                    return {"RUNNING_MODAL"}
+                if self.relax_active:
+                    self._end_relax(context)
+                    return {"RUNNING_MODAL"}
+                if self.tweak_indices:
+                    if self.tweak_kind == "VERTEX":
+                        self._auto_weld_tweak(context, event, self.tweak_seed_indices[0])
+                    self._clear_component_tweak(context)
+                return {"RUNNING_MODAL"}
+        if event.type == "LEFTMOUSE" and event.value == "RELEASE":
+            if self.stroke_active:
+                self._finish_draw_stroke(context)
+                return {"RUNNING_MODAL"}
+            if self.loop_slide_active:
+                self.loop_slide_active = False
+                self.loop_slide_edges = {}
+                context.workspace.status_text_set(
+                    "Quad Draw: Ctrl-hover loop | Ctrl+LMB drag slide | Ctrl+Shift hover/delete"
+                )
+                self.report(
+                    {"INFO"},
+                    f"Edge loop committed at {self.loop_slide_factor:.0%}",
+                )
+                return {"RUNNING_MODAL"}
+            if self.relax_active:
+                self._end_relax(context)
+                return {"RUNNING_MODAL"}
+            if self.extend_chain is not None:
+                self._commit_extend(context)
+                return {"RUNNING_MODAL"}
+            if self.left_tweak:
+                if self.tweak_indices and self.tweak_kind == "VERTEX":
+                    self._auto_weld_tweak(context, event, self.tweak_seed_indices[0])
+                self._clear_component_tweak(context)
+                self.left_tweak = False
+                return {"RUNNING_MODAL"}
+        if event.type == "MOUSEMOVE":
+            if self.soft_radius_adjust_active:
+                delta = round((event.mouse_x - self.soft_radius_start_x) / 18.0)
+                context.scene.formforge_quad_soft_radius = max(
+                    1, min(20, self.soft_radius_start_value + delta)
+                )
+                # Re-evaluate the preview immediately at the new radius.
+                self._update_component_hover(context, event)
+                context.workspace.status_text_set(
+                    f"Soft Selection Falloff: {context.scene.formforge_quad_soft_radius} rings"
+                )
+                context.area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if self.stroke_active:
+                self._append_draw_stroke(context, event)
+                context.area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            location = self._surface_hit(context, event)
+            self.hover_location = tuple(location) if location is not None else None
+            self.hover_vertex = self._nearest_vertex(context, event, radius=32.0)
+            self._update_component_hover(context, event)
+            self._update_face_preview(context, event)
+            if event.ctrl and event.shift:
+                self._update_delete_hover(context, event)
+                context.workspace.status_text_set(
+                    "Quad Draw Delete: red component will be deleted with Ctrl+Shift+LMB"
+                )
+            else:
+                self.delete_hover_kind = None
+                self.delete_hover_data = None
+                self._update_loop_preview(context, event)
+            self.hover_edge = (
+                self._nearest_boundary_edge(context, event)
+                if self.last_edge is None and not self.pending else None
+            )
+            context.area.tag_redraw()
+            if self.extend_chain is not None:
+                if location is not None:
+                    offset = Vector(location) - self.extend_anchor
+                    self.extend_points = tuple(
+                        self._project_to_surface(
+                            context, Vector(self.points[vertex]) + offset
+                        )
+                        for vertex in self.extend_chain
+                    )
+                return {"RUNNING_MODAL"}
+            if self.loop_slide_active:
+                self._slide_edge_loop(context, event)
+                context.area.tag_redraw()
+                return {"RUNNING_MODAL"}
+            if self.relax_active:
+                self._relax_weighted(context)
+                return {"RUNNING_MODAL"}
+            if self.tweak_indices:
+                if location is not None:
+                    delta = Vector(location) - self.tweak_anchor
+                    for index in self.tweak_indices:
+                        weight = self.tweak_weights.get(index, 1.0)
+                        if self.tweak_kind == "VERTEX" and len(self.tweak_seed_indices) == 1 and index == self.tweak_seed_indices[0]:
+                            self.points[index] = tuple(location)
+                        else:
+                            self.points[index] = self._project_to_surface(
+                                context, self.tweak_original[index] + delta * weight
+                            )
+                    self._sync_mesh()
+                return {"RUNNING_MODAL"}
+            if self.tweak_index is None:
+                return {"RUNNING_MODAL"}
+            if location is not None:
+                self.points[self.tweak_index] = tuple(location)
+                self._sync_mesh()
+            return {"RUNNING_MODAL"}
+        if event.type == "LEFTMOUSE" and event.value == "PRESS":
+            if (
+                context.scene.formforge_quad_creation_mode in {"STROKES", "CONTOURS"}
+                and not event.shift and not event.ctrl and not event.alt
+            ):
+                self._begin_draw_stroke(context, event)
+                return {"RUNNING_MODAL"}
+            if self.tab_extend:
+                self._begin_extend(
+                    context, event, context.scene.formforge_quad_extend_mode
+                )
+                return {"RUNNING_MODAL"}
+            if event.ctrl:
+                self._begin_loop_slide(context, event)
+                return {"RUNNING_MODAL"}
+            # Direct component editing while Idle. Maya documents MMB tweak,
+            # but accepting LMB drag as well makes the operation dependable on
+            # two-button/tablet configurations. Do not steal a click from an
+            # uncommitted polygon preview.
+            if not self.pending and self.component_hover_kind is not None:
+                if self._begin_component_tweak(context, event):
+                    self.left_tweak = True
+                    return {"RUNNING_MODAL"}
+            location = self._surface_hit(context, event)
+            if location is not None:
+                # Dot placement never creates topology. Shift-hover selects a
+                # region and Shift+LMB is the only face-commit transaction.
+                self._add_dot(location)
+                context.area.tag_redraw()
+            return {"RUNNING_MODAL"}
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        global _ACTIVE_QUAD_DRAW
+        if getattr(self, "_awaiting_viewport", False):
+            if event.type == "ESC":
+                context.workspace.status_text_set(None)
+                self._awaiting_viewport = False
+                return {"CANCELLED"}
+            if (
+                context.area is not None
+                and context.area.type == "VIEW_3D"
+                and context.region is not None
+                and context.region.type == "WINDOW"
+                and event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}
+            ):
+                context.workspace.status_text_set(None)
+                self._awaiting_viewport = False
+                log_event("INFO", "Quad Draw viewport handoff")
+                # Start a clean Quad Draw instance with genuine viewport event
+                # coordinates; this launcher instance then retires.
+                result = bpy.ops.formforge.quad_draw("INVOKE_DEFAULT")
+                log_event("INFO", "Quad Draw viewport launch returned", result=sorted(result))
+                return {"FINISHED"}
+            return {"PASS_THROUGH"}
+        try:
+            return self._modal_impl(context, event)
+        except Exception as exc:
+            log_event("ERROR", "Quad Draw safely cancelled", error=str(exc), trace=traceback.format_exc())
+            self._cleanup(context, delete_object=True)
+            if _ACTIVE_QUAD_DRAW is self:
+                _ACTIVE_QUAD_DRAW = None
+            self.report({"ERROR"}, "Quad Draw stopped safely; see Developer Log")
+            return {"CANCELLED"}
+
+    def cancel(self, context):
+        global _ACTIVE_QUAD_DRAW
+        self._cleanup(context, delete_object=True)
+        if _ACTIVE_QUAD_DRAW is self:
+            _ACTIVE_QUAD_DRAW = None
+
+    def invoke(self, context, _event):
+        global _ACTIVE_QUAD_DRAW
+        if context.area is None or context.area.type != "VIEW_3D":
+            self.report({"WARNING"}, "Start Quad Draw from the 3D viewport")
+            return {"CANCELLED"}
+        if context.region is None or context.region.type != "WINDOW":
+            target = context.scene.formforge_live_surface
+            if not target or target.type != "MESH" or context.mode != "OBJECT":
+                self.report({"WARNING"}, "Select a mesh and choose Make Live first")
+                return {"CANCELLED"}
+            self._awaiting_viewport = True
+            context.window_manager.modal_handler_add(self)
+            context.workspace.status_text_set(
+                "Quad Draw ready — move the pointer into the 3D viewport"
+            )
+            self.report({"INFO"}, "Move the pointer into the viewport to begin Quad Draw")
+            log_event("INFO", "Quad Draw waiting for viewport handoff")
+            return {"RUNNING_MODAL"}
+        self.source_area = context.area
+        self.source_region = context.region
+        self.source_area_pointer = context.area.as_pointer()
+        target = context.scene.formforge_live_surface
+        if not target or target.type != "MESH" or context.mode != "OBJECT":
+            self.report({"WARNING"}, "Select a mesh and choose Make Live first")
+            return {"CANCELLED"}
+        try:
+            depsgraph = context.evaluated_depsgraph_get()
+            surface_bvh = BVHTree.FromObject(target, depsgraph, deform=True, cage=False)
+            evaluated_target = target.evaluated_get(depsgraph)
+            evaluated_mesh = evaluated_target.to_mesh()
+            evaluated_mesh.calc_loop_triangles()
+            evaluated_matrix = evaluated_target.matrix_world
+            surface_triangles = [
+                tuple(evaluated_matrix @ evaluated_mesh.vertices[index].co for index in triangle.vertices)
+                for triangle in evaluated_mesh.loop_triangles
+            ]
+            evaluated_target.to_mesh_clear()
+        except Exception as exc:
+            log_event("ERROR", "Could not cache live surface", error=str(exc))
+            self.report({"ERROR"}, "Could not prepare the live surface; see Developer Log")
+            return {"CANCELLED"}
+        if surface_bvh is None:
+            self.report({"ERROR"}, "The live mesh has no usable surface")
+            return {"CANCELLED"}
+        self.target = target
+        self.surface_bvh = surface_bvh
+        self.surface_triangles = surface_triangles
+        self.target_matrix = target.matrix_world.copy()
+        self.target_inverse = self.target_matrix.inverted_safe()
+        self.target_scale = max(
+            1e-6,
+            max((self.target_matrix.to_3x3() @ Vector(corner)).length for corner in target.bound_box),
+        )
+        self.cleaned = False
+        _ACTIVE_QUAD_DRAW = self
+        self.points = []
+        self.faces = []
+        self.pending = []
+        self.preview_face = None
+        self.last_edge = None
+        self.tweak_index = None
+        self.tweak_indices = []
+        self.tweak_kind = None
+        self.tweak_anchor = None
+        self.tweak_original = {}
+        self.tweak_seed_indices = []
+        self.tweak_weights = {}
+        self.hover_soft_weights = {}
+        self.relax_index = None
+        self.relax_active = False
+        self.relax_weights = {}
+        self.tab_extend = False
+        self.extend_chain = None
+        self.extend_closed = False
+        self.extend_anchor = None
+        self.extend_points = None
+        self.hover_location = None
+        self.hover_edge = None
+        self.hover_vertex = None
+        self.component_hover_kind = None
+        self.component_hover_data = None
+        self.delete_hover_kind = None
+        self.delete_hover_data = None
+        self.loop_preview_segments = []
+        self.loop_slide_active = False
+        self.loop_slide_start_x = 0
+        self.loop_slide_factor = 0.5
+        self.loop_slide_edges = {}
+        self.stroke_active = False
+        self.stroke_points = []
+        self.stroke_screen_points = []
+        self.stroke_guide = None
+        self.last_contour = None
+        self.clear_request_seen = context.scene.formforge_quad_clear_request
+        self.left_tweak = False
+        self.soft_radius_key_held = False
+        self.soft_radius_adjusted = False
+        self.soft_radius_initial_state = context.scene.formforge_quad_soft_selection
+        self.soft_radius_adjust_active = False
+        self.soft_radius_start_x = 0
+        self.soft_radius_start_value = context.scene.formforge_quad_soft_radius
+        self.draw_handle = None
+        self.undo_history = []
+        self.redo_history = []
+        selected = context.active_object
+        self.created_retopo = not (
+            selected and selected.type == "MESH" and selected != target
+        )
+        self.backup_mesh = None
+        self.original_matrix = None
+        if self.created_retopo:
+            self.mesh = bpy.data.meshes.new(f"Retopo_{target.name}")
+            self.retopo = bpy.data.objects.new(f"Retopo_{target.name}", self.mesh)
+            context.collection.objects.link(self.retopo)
+        else:
+            # A selected non-live mesh is the editable retopology output. Work
+            # in world coordinates while retaining a full backup for Esc.
+            self.retopo = selected
+            self.original_matrix = selected.matrix_world.copy()
+            self.backup_mesh = selected.data.copy()
+            self.points = [tuple(selected.matrix_world @ vertex.co) for vertex in selected.data.vertices]
+            self.faces = [tuple(poly.vertices) for poly in selected.data.polygons]
+            self.mesh = selected.data
+            selected.matrix_world.identity()
+            self._sync_mesh()
+        self.retopo.show_in_front = True
+        self.retopo.display_type = "SOLID"
+        self.symmetry_modifier = None
+        self.symmetry_modifier_added = False
+        self._sync_quad_symmetry(context)
+        self.previous_retopo_color = tuple(self.retopo.color)
+        self.previous_retopo_show_wire = self.retopo.show_wire
+        self.previous_retopo_all_edges = self.retopo.show_all_edges
+        self.retopo.color = (0.0, 0.56, 0.82, 1.0)
+        self.retopo.show_wire = True
+        self.retopo.show_all_edges = True
+        self.previous_color_type = context.space_data.shading.color_type
+        context.space_data.shading.color_type = "OBJECT"
+        target.select_set(False)
+        self.retopo.select_set(True)
+        context.view_layer.objects.active = self.retopo
+        self.draw_handle = bpy.types.SpaceView3D.draw_handler_add(
+            self._draw_preview, (), "WINDOW", "POST_VIEW"
+        )
+        context.window.cursor_modal_set("CROSSHAIR")
+        context.workspace.status_text_set(
+            "Quad Draw: 1 Dots | 2 Guide Strips | 3 Contours | Shift-hover commit | Ctrl loop | Ctrl+Shift delete"
+        )
+        context.window_manager.modal_handler_add(self)
+        log_event(
+            "INFO", "Safe Quad Draw started", target=target.name,
+            retopo=self.retopo.name, reused_selected=not self.created_retopo,
+        )
+        return {"RUNNING_MODAL"}

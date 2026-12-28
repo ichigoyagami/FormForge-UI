@@ -1,0 +1,204 @@
+class FORGE_OT_add_primitive(bpy.types.Operator):
+    bl_idname = "formforge.add_primitive"
+    bl_label = "Create Primitive"
+    bl_options = {"REGISTER", "UNDO"}
+
+    primitive: EnumProperty(
+        items=(
+            ("CUBE", "Cube", "Polygon cube"),
+            ("SPHERE", "Sphere", "UV sphere"),
+            ("CYLINDER", "Cylinder", "Polygon cylinder"),
+            ("PLANE", "Plane", "Polygon plane"),
+            ("TORUS", "Torus", "Polygon torus"),
+            ("CONE", "Cone", "Polygon cone"),
+        ),
+        default="CUBE",
+    )
+
+    def execute(self, _context):
+        operators = {
+            "CUBE": bpy.ops.mesh.primitive_cube_add,
+            "SPHERE": bpy.ops.mesh.primitive_uv_sphere_add,
+            "CYLINDER": bpy.ops.mesh.primitive_cylinder_add,
+            "PLANE": bpy.ops.mesh.primitive_plane_add,
+            "TORUS": bpy.ops.mesh.primitive_torus_add,
+            "CONE": bpy.ops.mesh.primitive_cone_add,
+        }
+        try:
+            operators[self.primitive]()
+            log_event("INFO", "Primitive created", primitive=self.primitive)
+            return {"FINISHED"}
+        except Exception as exc:
+            log_event("ERROR", "Primitive creation failed", error=str(exc))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_freeze_transforms(bpy.types.Operator):
+    bl_idname = "formforge.freeze_transforms"
+    bl_label = "Freeze Transformations"
+    bl_description = "Apply location, rotation and scale like Maya Freeze Transformations"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        if not context.selected_editable_objects:
+            self.report({"WARNING"}, "Select at least one object")
+            return {"CANCELLED"}
+        try:
+            bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+            log_event("INFO", "Transforms frozen", count=len(context.selected_editable_objects))
+            return {"FINISHED"}
+        except Exception as exc:
+            log_event("ERROR", "Freeze transformations failed", error=str(exc))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_center_pivot(bpy.types.Operator):
+    bl_idname = "formforge.center_pivot"
+    bl_label = "Center Pivot"
+    bl_description = "Move the selected object's pivot to the center of its geometry"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        if not context.selected_editable_objects:
+            self.report({"WARNING"}, "Select at least one object")
+            return {"CANCELLED"}
+        bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="BOUNDS")
+        log_event("INFO", "Pivots centered", count=len(context.selected_editable_objects))
+        self.report({"INFO"}, "Pivot centered on selected geometry")
+        return {"FINISHED"}
+
+
+class FORGE_OT_mesh_separate(bpy.types.Operator):
+    """Maya-style Mesh > Separate using Blender's native mesh separation."""
+
+    bl_idname = "formforge.mesh_separate"
+    bl_label = "Separate"
+    bl_description = (
+        "Separate disconnected polygon shells into independent mesh objects; "
+        "in Edit Mode separate the selected components"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None and context.active_object.type == "MESH"
+
+    def execute(self, context):
+        original_mode = context.mode
+        try:
+            if original_mode == "OBJECT":
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.select_all(action="SELECT")
+                bpy.ops.mesh.separate(type="LOOSE")
+                bpy.ops.object.mode_set(mode="OBJECT")
+                message = "Separated disconnected polygon shells"
+            elif original_mode == "EDIT_MESH":
+                bpy.ops.mesh.separate(type="SELECTED")
+                message = "Separated selected polygon components"
+            else:
+                self.report({"WARNING"}, "Use Separate in Object or Mesh Edit Mode")
+                return {"CANCELLED"}
+            log_event("INFO", "Mesh separated", mode=original_mode)
+            self.report({"INFO"}, message)
+            return {"FINISHED"}
+        except RuntimeError as exc:
+            self.report({"ERROR"}, f"Mesh Separate failed: {exc}")
+            return {"CANCELLED"}
+
+
+class FORGE_OT_maya_mirror(bpy.types.Operator):
+    bl_idname = "formforge.maya_mirror"
+    bl_label = "Mirror"
+    bl_description = "Bisect at the local origin, mirror one side and merge the center seam"
+    bl_options = {"REGISTER", "UNDO"}
+
+    axis: EnumProperty(
+        name="Mirror Axis",
+        items=(("X", "X", "Mirror across local X"), ("Y", "Y", "Mirror across local Y"), ("Z", "Z", "Mirror across local Z")),
+        default="X",
+    )
+    keep_side: EnumProperty(
+        name="Keep Side",
+        items=(("POSITIVE", "Positive", "Keep the positive side"), ("NEGATIVE", "Negative", "Keep the negative side")),
+        default="POSITIVE",
+    )
+    merge_threshold: FloatProperty(
+        name="Merge Threshold", default=0.001, min=0.0, soft_max=0.1, precision=5,
+    )
+    apply_result: BoolProperty(
+        name="Apply Immediately", default=False,
+        description="Apply the modifier now instead of preserving editable history",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and any(obj.type == "MESH" for obj in context.selected_editable_objects)
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def execute(self, context):
+        axis_index = "XYZ".index(self.axis)
+        original_active = context.view_layer.objects.active
+        mirrored = 0
+        for obj in context.selected_editable_objects:
+            if obj.type != "MESH":
+                continue
+            context.view_layer.objects.active = obj
+            modifier = obj.modifiers.new("FormForge Maya Mirror", "MIRROR")
+            modifier.use_axis = (False, False, False)
+            modifier.use_axis[axis_index] = True
+            modifier.use_bisect_axis[axis_index] = True
+            modifier.use_bisect_flip_axis[axis_index] = self.keep_side == "NEGATIVE"
+            modifier.use_clip = True
+            modifier.use_mirror_merge = True
+            modifier.merge_threshold = self.merge_threshold
+            if self.apply_result:
+                bpy.ops.object.modifier_apply(modifier=modifier.name)
+            mirrored += 1
+        context.view_layer.objects.active = original_active
+        log_event(
+            "INFO", "Maya mirror created", count=mirrored, axis=self.axis,
+            keep_side=self.keep_side, threshold=self.merge_threshold,
+            applied=self.apply_result,
+        )
+        self.report({"INFO"}, f"Mirrored {mirrored} mesh object(s); center seam merged")
+        return {"FINISHED"}
+
+
+class FORGE_OT_merge_vertices(bpy.types.Operator):
+    bl_idname = "formforge.merge_vertices"
+    bl_label = "Merge Vertices"
+    bl_description = "Merge selected vertices using Maya-style target choices"
+    bl_options = {"REGISTER", "UNDO"}
+
+    method: EnumProperty(
+        name="Merge To",
+        items=(
+            ("CENTER", "Center", "Merge at the average position"),
+            ("CURSOR", "3D Cursor", "Merge at the 3D cursor"),
+            ("COLLAPSE", "Collapse", "Collapse each connected selection"),
+            ("FIRST", "First Selected", "Merge to the first selection-history vertex"),
+            ("LAST", "Last Selected", "Merge to the last selection-history vertex"),
+        ),
+        default="CENTER",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH" and context.active_object is not None
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self, width=300)
+
+    def execute(self, _context):
+        try:
+            bpy.ops.mesh.merge(type=self.method)
+            log_event("INFO", "Vertices merged", method=self.method)
+            return {"FINISHED"}
+        except RuntimeError as exc:
+            self.report({"ERROR"}, f"Select two or more vertices: {exc}")
+            return {"CANCELLED"}
+

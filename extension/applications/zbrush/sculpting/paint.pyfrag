@@ -1,0 +1,241 @@
+"""UV-free PolyPaint wiring for the ZBrush application profile.
+
+Blender stores vertex paint in a mesh Color Attribute. Multires subdivision
+grids do not expose independent color samples to Python, so FormForge creates
+a dense, UV-free paint proxy from the currently evaluated Multires surface.
+The source Multires object remains untouched and is restored for Sculpt mode.
+"""
+
+_POLYPAINT_ATTRIBUTE = "formforge_polypaint"
+_POLYPAINT_PROXY_FLAG = "formforge_polypaint_proxy"
+_POLYPAINT_SOURCE = "formforge_polypaint_source"
+_POLYPAINT_LEVEL = "formforge_polypaint_level"
+
+
+def _ensure_polypaint_attribute(obj):
+    mesh = obj.data
+    attribute = mesh.color_attributes.get(_POLYPAINT_ATTRIBUTE)
+    if attribute is None:
+        attribute = mesh.color_attributes.new(
+            name=_POLYPAINT_ATTRIBUTE,
+            type="BYTE_COLOR",
+            domain="POINT",
+        )
+        for sample in attribute.data:
+            sample.color = (0.5, 0.5, 0.5, 1.0)
+    mesh.color_attributes.active_color = attribute
+    mesh.color_attributes.render_color_index = mesh.color_attributes.find(
+        attribute.name
+    )
+    return attribute
+
+
+def _paint_source(obj):
+    if not bool(obj.get(_POLYPAINT_PROXY_FLAG, False)):
+        return obj
+    return bpy.data.objects.get(str(obj.get(_POLYPAINT_SOURCE, "")))
+
+
+def _proxy_for_source(source, level):
+    for candidate in bpy.data.objects:
+        if (
+            bool(candidate.get(_POLYPAINT_PROXY_FLAG, False))
+            and candidate.get(_POLYPAINT_SOURCE) == source.name_full
+            and int(candidate.get(_POLYPAINT_LEVEL, -1)) == int(level)
+        ):
+            return candidate
+    return None
+
+
+def _make_polypaint_proxy(context, source):
+    modifier = _multires_modifier(source)
+    level = int(modifier.sculpt_levels if modifier else 0)
+    proxy = _proxy_for_source(source, level)
+    if proxy is None:
+        depsgraph = context.evaluated_depsgraph_get()
+        evaluated = source.evaluated_get(depsgraph)
+        mesh = bpy.data.meshes.new_from_object(
+            evaluated,
+            preserve_all_data_layers=True,
+            depsgraph=depsgraph,
+        )
+        mesh.name = f"{source.data.name}_PolyPaint_L{level}"
+        proxy = bpy.data.objects.new(
+            f"{source.name}_PolyPaint_L{level}", mesh
+        )
+        collection = (
+            source.users_collection[0]
+            if source.users_collection
+            else context.collection
+        )
+        collection.objects.link(proxy)
+        proxy.matrix_world = source.matrix_world.copy()
+        proxy[_POLYPAINT_PROXY_FLAG] = True
+        proxy[_POLYPAINT_SOURCE] = source.name_full
+        proxy[_POLYPAINT_LEVEL] = level
+    proxy.hide_set(False)
+    proxy.hide_viewport = False
+    source.hide_set(True)
+    context.view_layer.objects.active = proxy
+    proxy.select_set(True)
+    source.select_set(False)
+    return proxy, level
+
+
+def _restore_polypaint_source(context, proxy):
+    source = _paint_source(proxy)
+    if source is None:
+        return None
+    proxy.hide_set(True)
+    proxy.select_set(False)
+    source.hide_set(False)
+    source.hide_viewport = False
+    source.select_set(True)
+    context.view_layer.objects.active = source
+    return source
+
+
+def _ensure_polypaint_material(obj):
+    material = obj.active_material
+    if material is None:
+        material = bpy.data.materials.new(f"{obj.name} PolyPaint")
+        material.use_nodes = True
+        obj.data.materials.append(material)
+        obj.active_material_index = len(obj.data.materials) - 1
+    elif not material.use_nodes:
+        material.use_nodes = True
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    attribute = nodes.get("FormForge PolyPaint")
+    if attribute is None or attribute.bl_idname != "ShaderNodeVertexColor":
+        if attribute is not None:
+            nodes.remove(attribute)
+        attribute = nodes.new("ShaderNodeVertexColor")
+        attribute.name = "FormForge PolyPaint"
+        attribute.label = "FormForge PolyPaint"
+    attribute.layer_name = _POLYPAINT_ATTRIBUTE
+    bsdf = next((node for node in nodes if node.type == "BSDF_PRINCIPLED"), None)
+    if bsdf and not any(
+        link.to_node == bsdf and link.to_socket == bsdf.inputs["Base Color"]
+        for link in links
+    ):
+        links.new(attribute.outputs["Color"], bsdf.inputs["Base Color"])
+    return material
+
+
+class FORGE_OT_zbrush_paint_mode(bpy.types.Operator):
+    bl_idname = "formforge.zbrush_paint_mode"
+    bl_label = "ZBrush PolyPaint Mode"
+    bl_description = "Paint a UV-free POINT color attribute or return to Sculpt"
+    bl_options = {"REGISTER", "UNDO"}
+
+    mode: EnumProperty(items=(
+        ("PAINT", "PolyPaint", "Paint formforge_polypaint without UVs"),
+        ("SCULPT", "Sculpt", "Restore Multires and return to native Sculpt mode"),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            getattr(context.scene, "formforge_ui_profile", "MAYA") == "ZBRUSH"
+            and _active_mesh(context) is not None
+        )
+
+    def execute(self, context):
+        obj = _active_mesh(context)
+        try:
+            if self.mode == "PAINT":
+                if context.mode != "OBJECT":
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                source = _paint_source(obj)
+                proxy, level = _make_polypaint_proxy(context, source)
+                attribute = _ensure_polypaint_attribute(proxy)
+                _ensure_polypaint_material(proxy)
+                bpy.ops.object.mode_set(mode="VERTEX_PAINT")
+                log_event(
+                    "INFO",
+                    "ZBrush PolyPaint entered",
+                    attribute=attribute.name,
+                    domain=attribute.domain,
+                    source=source.name_full,
+                    proxy=proxy.name_full,
+                    multires_level=level,
+                    samples=len(proxy.data.vertices),
+                )
+                self.report(
+                    {"INFO"},
+                    f"UV-free PolyPaint ready at Multires level {level}",
+                )
+            else:
+                if context.mode != "OBJECT":
+                    bpy.ops.object.mode_set(mode="OBJECT")
+                source = _restore_polypaint_source(context, obj) or obj
+                bpy.ops.object.mode_set(mode="SCULPT")
+                log_event(
+                    "INFO",
+                    "ZBrush sculpt mode restored after PolyPaint",
+                    source=source.name_full,
+                )
+        except RuntimeError as exc:
+            log_event("ERROR", "ZBrush PolyPaint mode failed", error=str(exc))
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FORGE_OT_zbrush_polypaint_bake(bpy.types.Operator):
+    bl_idname = "formforge.zbrush_polypaint_bake"
+    bl_label = "Bake PolyPaint to UV Texture"
+    bl_description = "Bake formforge_polypaint to an image; UVs are required only here"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            getattr(context.scene, "formforge_ui_profile", "MAYA") == "ZBRUSH"
+            and _active_mesh(context) is not None
+        )
+
+    def execute(self, context):
+        obj = _active_mesh(context)
+        attribute = obj.data.color_attributes.get(_POLYPAINT_ATTRIBUTE)
+        if attribute is None:
+            self.report({"ERROR"}, "No FormForge PolyPaint color attribute exists")
+            return {"CANCELLED"}
+        if not obj.data.uv_layers:
+            self.report({"ERROR"}, "Create or import UVs before baking PolyPaint")
+            return {"CANCELLED"}
+        material = _ensure_polypaint_material(obj)
+        nodes = material.node_tree.nodes
+        image = bpy.data.images.new(
+            f"{obj.name} PolyPaint Bake",
+            width=context.scene.formforge_paint_resolution,
+            height=context.scene.formforge_paint_resolution,
+            alpha=True,
+        )
+        target = nodes.new("ShaderNodeTexImage")
+        target.name = "FormForge PolyPaint Bake"
+        target.label = "FormForge PolyPaint Bake"
+        target.image = image
+        nodes.active = target
+        for node in nodes:
+            node.select = node == target
+        previous_engine = context.scene.render.engine
+        try:
+            if context.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            context.scene.render.engine = "CYCLES"
+            bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"})
+        except RuntimeError as exc:
+            self.report({"ERROR"}, f"PolyPaint bake failed: {exc}")
+            return {"CANCELLED"}
+        finally:
+            context.scene.render.engine = previous_engine
+        log_event(
+            "INFO",
+            "ZBrush PolyPaint baked to texture",
+            image=image.name,
+            resolution=context.scene.formforge_paint_resolution,
+        )
+        self.report({"INFO"}, f"Baked PolyPaint to {image.name}")
+        return {"FINISHED"}

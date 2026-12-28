@@ -1,0 +1,2 @@
+"""Maya rigging workflow drawer."""
+

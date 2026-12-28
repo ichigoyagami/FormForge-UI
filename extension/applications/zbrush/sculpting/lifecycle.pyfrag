@@ -1,0 +1,134 @@
+CLASSES = (
+    FORGE_OT_sculpt_enter,
+    FORGE_OT_sculpt_brush,
+    FORGE_OT_sculpt_mask,
+    FORGE_OT_sculpt_face_set,
+    FORGE_OT_sculpt_dyntopo,
+    FORGE_OT_sculpt_voxel_remesh,
+    FORGE_OT_sculpt_multires,
+    FORGE_OT_zbrush_paint_mode,
+    FORGE_OT_zbrush_polypaint_bake,
+    FORGE_OT_zbrush_modifier_mode,
+    FORGE_OT_zbrush_modifier_listener,
+    FORGE_OT_zbrush_canvas_rotate,
+    FORGE_OT_zbrush_view_pan,
+    FORGE_OT_zbrush_view_zoom,
+    FORGE_OT_zbrush_reverse_mask_stroke,
+    FORGE_OT_zbrush_selection_stroke,
+    FORGE_OT_zbrush_interaction_mode,
+    FORGE_OT_zbrush_visibility,
+    FORGE_OT_multires_roundtrip_export,
+    FORGE_OT_multires_roundtrip_import,
+    FORGE_OT_subtool_action,
+    FORGE_OT_subtool_select,
+    FORGE_PT_sculpt,
+    FORGE_PT_subtools,
+)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.formforge_sculpt_voxel_size = FloatProperty(
+        name="Voxel Size",
+        description="Voxel size used by Blender's native voxel remesher",
+        default=0.02,
+        min=0.0001,
+        max=1.0,
+        precision=4,
+    )
+    bpy.types.Scene.formforge_paint_resolution = IntProperty(
+        name="Paint Resolution",
+        description="Resolution used when baking PolyPaint to a UV texture",
+        default=2048,
+        min=256,
+        max=8192,
+    )
+    bpy.types.Scene.formforge_zbrush_interaction_state = EnumProperty(
+        name="ZBrush Interaction",
+        items=(
+            ("BRUSH", "Brush", "Use the selected native Blender sculpt brush"),
+            ("MASK", "Mask", "Use Blender's native Mask tool"),
+            ("SELECT_HIDE", "Select / Hide", "Use Blender's native Box Hide tool"),
+            ("SMOOTH", "Smooth", "Use Blender's native Smooth tool"),
+        ),
+        default="BRUSH",
+        options={"SKIP_SAVE"},
+    )
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig:
+        # The persistent viewport listener owns bare modifiers. A second Ctrl
+        # modal operator here competed for the same Blender 5.2 stroke.
+        for map_name, space_type in (("Sculpt", "EMPTY"), ("3D View", "VIEW_3D")):
+            sculpt_keymap = keyconfig.keymaps.new(
+                name=map_name, space_type=space_type, region_type="WINDOW"
+            )
+            for key, shift, action in (
+                ("H", False, "HIDE_ACTIVE"),
+                ("H", True, "SHOW_ALL"),
+            ):
+                item = sculpt_keymap.keymap_items.new(
+                    "formforge.zbrush_visibility", key, "PRESS",
+                    ctrl=True, shift=shift, head=True,
+                )
+                item.properties.action = action
+                _SCULPT_KEYMAPS.append((sculpt_keymap, item))
+        sculpt_keymap = keyconfig.keymaps.new(
+            name="Sculpt", space_type="EMPTY", region_type="WINDOW"
+        )
+        item = sculpt_keymap.keymap_items.new(
+            "formforge.zbrush_selection_stroke",
+            "LEFTMOUSE", "PRESS", ctrl=True, shift=True, head=True,
+        )
+        _SCULPT_KEYMAPS.append((sculpt_keymap, item))
+        item = sculpt_keymap.keymap_items.new(
+            "formforge.zbrush_reverse_mask_stroke",
+            "LEFTMOUSE", "PRESS", ctrl=True, alt=True, head=True,
+        )
+        _SCULPT_KEYMAPS.append((sculpt_keymap, item))
+        item = sculpt_keymap.keymap_items.new(
+            "formforge.zbrush_canvas_rotate",
+            "LEFTMOUSE", "PRESS", head=True,
+        )
+        _SCULPT_KEYMAPS.append((sculpt_keymap, item))
+        item = sculpt_keymap.keymap_items.new(
+            "formforge.zbrush_view_zoom",
+            "LEFTMOUSE", "PRESS", alt=True, head=True,
+        )
+        _SCULPT_KEYMAPS.append((sculpt_keymap, item))
+        item = sculpt_keymap.keymap_items.new(
+            "formforge.zbrush_view_pan",
+            "RIGHTMOUSE", "PRESS", alt=True, head=True,
+        )
+        _SCULPT_KEYMAPS.append((sculpt_keymap, item))
+    if (
+        not bpy.app.background
+        and not bpy.app.timers.is_registered(_ensure_zbrush_modifier_listener)
+    ):
+        bpy.app.timers.register(
+            _ensure_zbrush_modifier_listener,
+            first_interval=0.1,
+            persistent=True,
+        )
+
+
+def unregister():
+    if bpy.app.timers.is_registered(_ensure_zbrush_modifier_listener):
+        bpy.app.timers.unregister(_ensure_zbrush_modifier_listener)
+    for keymap, item in reversed(_SCULPT_KEYMAPS):
+        try:
+            keymap.keymap_items.remove(item)
+        except (ReferenceError, RuntimeError):
+            pass
+    _SCULPT_KEYMAPS.clear()
+    if hasattr(bpy.types.Scene, "formforge_sculpt_voxel_size"):
+        del bpy.types.Scene.formforge_sculpt_voxel_size
+    if hasattr(bpy.types.Scene, "formforge_paint_resolution"):
+        del bpy.types.Scene.formforge_paint_resolution
+    if hasattr(bpy.types.Scene, "formforge_zbrush_interaction_state"):
+        del bpy.types.Scene.formforge_zbrush_interaction_state
+    for cls in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass

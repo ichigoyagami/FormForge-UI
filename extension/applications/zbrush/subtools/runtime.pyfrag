@@ -1,0 +1,65 @@
+class FORGE_OT_subtool_action(bpy.types.Operator):
+    bl_idname = "formforge.subtool_action"
+    bl_label = "SubTool Action"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(items=(
+        ("DUPLICATE", "Duplicate", ""),
+        ("SOLO", "Solo", ""),
+        ("SHOW_ALL", "Show All", ""),
+        ("DELETE", "Delete", ""),
+    ))
+
+    @classmethod
+    def poll(cls, context):
+        return _active_mesh(context) is not None
+
+    def execute(self, context):
+        obj = _active_mesh(context)
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        if self.action == "DUPLICATE":
+            copy = obj.copy()
+            copy.data = obj.data.copy()
+            context.collection.objects.link(copy)
+            context.view_layer.objects.active = copy
+            copy.select_set(True)
+        elif self.action == "DELETE":
+            bpy.ops.object.delete(use_global=False, confirm=True)
+        elif self.action == "SOLO":
+            bpy.ops.view3d.localview(frame_selected=False)
+        elif self.action == "SHOW_ALL":
+            for scene_obj in context.scene.objects:
+                scene_obj.hide_set(False)
+        return {"FINISHED"}
+
+
+class FORGE_OT_subtool_select(bpy.types.Operator):
+    bl_idname = "formforge.subtool_select"
+    bl_label = "Select SubTool"
+    bl_description = "Make this mesh the active ZBrush-style SubTool"
+    bl_options = {"REGISTER"}
+
+    object_name: StringProperty()
+
+    def execute(self, context):
+        obj = context.scene.objects.get(self.object_name)
+        if not obj or obj.type != "MESH":
+            return {"CANCELLED"}
+        previous_mode = context.mode
+        if previous_mode != "OBJECT" and context.active_object:
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except RuntimeError:
+                pass
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.hide_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        try:
+            bpy.ops.object.mode_set(mode="SCULPT")
+        except RuntimeError:
+            pass
+        return {"FINISHED"}
+
+

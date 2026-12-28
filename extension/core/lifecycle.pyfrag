@@ -1,0 +1,588 @@
+def draw_formforge_help(self, _context):
+    layout = self.layout
+    layout.operator("formforge.about", icon="INFO")
+    layout.operator("formforge.open_dev_log", icon="TEXT")
+    layout.operator("formforge.export_diagnostics", icon="EXPORT")
+    layout.separator()
+    op = layout.operator("wm.url_open", text="3D Engine Manual", icon="HELP")
+    op.url = "https://docs.blender.org/manual/en/latest/"
+
+
+def _brand_native_windows():
+    if sys.platform != "win32" or bpy.app.background:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        process_id = os.getpid()
+        windows = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_callback(hwnd, _lparam):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == process_id and user32.IsWindowVisible(hwnd):
+                windows.append(hwnd)
+            return True
+
+        user32.EnumWindows(enum_callback, 0)
+        for hwnd in windows:
+            length = user32.GetWindowTextLengthW(hwnd)
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            old_title = buffer.value
+            if old_title and "FormForge Studio" not in old_title:
+                project = os.path.basename(bpy.data.filepath) if bpy.data.filepath else "Untitled"
+                user32.SetWindowTextW(hwnd, f"{project} - FormForge Studio {ADDON_VERSION}")
+    except Exception as exc:
+        log_event("WARNING", "Native window branding could not be applied", error=str(exc))
+    return 2.0
+
+
+@bpy.app.handlers.persistent
+def _load_handler(_unused):
+    if not bpy.app.timers.is_registered(_sync_profile_engine):
+        bpy.app.timers.register(_sync_profile_engine, first_interval=0.0)
+    log_event("INFO", "Scene loaded", filepath=bpy.data.filepath or "Unsaved")
+
+
+def _sync_profile_engine():
+    profile = _ui_profile(bpy.context)
+    _apply_profile_keymaps(profile)
+    warnings = _set_maya_engine_enabled(profile == "MAYA")
+    if profile == "MAYA" and warnings:
+        scene = getattr(bpy.context, "scene", None)
+        if scene is not None:
+            scene.formforge_ui_profile = "BLENDER"
+        _apply_profile_keymaps("BLENDER")
+        log_event("WARNING", "Maya engine unavailable; using Blender profile", warnings=warnings)
+
+
+def _apply_formforge_startup():
+    """Apply the visible FormForge defaults once Blender has a window."""
+    try:
+        _sync_profile_engine()
+        profile = _ui_profile(bpy.context)
+        if profile == "BLENDER":
+            _activate_keyconfig("Blender")
+            try:
+                bpy.ops.preferences.reset_default_theme()
+            except Exception:
+                pass
+            bpy.ops.wm.save_userpref()
+            log_event("INFO", "Blender profile startup applied")
+            return None
+        elif profile == "ZBRUSH":
+            _activate_keyconfig("Blender")
+        else:
+            bpy.ops.formforge.apply_maya_setup()
+        rename = {
+            "Layout": "General",
+            "Modeling": "Polygon",
+            "Sculpting": "Sculpt",
+            "UV Editing": "UV",
+            "Shading": "Lookdev",
+            "Animation": "Animate",
+            "Rendering": "Render",
+            "Compositing": "Composite",
+            "Geometry Nodes": "Procedural",
+            "Scripting": "Developer",
+        }
+        for old_name, new_name in rename.items():
+            workspace = bpy.data.workspaces.get(old_name)
+            if workspace and not bpy.data.workspaces.get(new_name):
+                workspace.name = new_name
+        for screen in bpy.data.screens:
+            for area in screen.areas:
+                if area.type == "VIEW_3D":
+                    area.spaces.active.show_region_ui = True
+        # Persist the enabled extension, keymap and FormForge interface settings
+        # so users do not have to activate the UI again on the next launch.
+        bpy.ops.wm.save_userpref()
+        log_event("INFO", "FormForge startup workspace applied")
+    except Exception as exc:
+        log_event("ERROR", "FormForge startup failed", error=str(exc))
+    return None
+
+
+CLASSES = (
+    FORGE_OT_switch_ui_profile,
+    FORGE_OT_set_maya_menu_set,
+    FORGE_OT_set_panel_side,
+    FORGE_OT_toggle_panels,
+    FORGE_OT_reset_layout,
+    FORGE_OT_apply_maya_setup,
+    FORGE_OT_add_primitive,
+    FORGE_OT_maya_mirror,
+    FORGE_OT_merge_vertices,
+    FORGE_OT_open_uv_editor,
+    FORGE_OT_open_uv_sets,
+    FORGE_OT_checker_shader,
+    FORGE_OT_uv_project,
+    FORGE_OT_uv_seam_action,
+    FORGE_OT_component_mode,
+    FORGE_OT_select_connected_faces,
+    FORGE_OT_multi_cut,
+    FORGE_OT_multicut_loop,
+    FORGE_OT_multicut_ctrl_loop,
+    FORGE_OT_multicut_slice,
+    FORGE_OT_select_tool,
+    FORGE_OT_repeat_last,
+    FORGE_OT_maya_dolly,
+    FORGE_OT_toggle_soft_selection,
+    FORGE_OT_toggle_isolate_selected,
+    FORGE_OT_maya_hold_control,
+    FORGE_OT_maya_axis_point_snap,
+    FORGE_OT_maya_component_pivot,
+    FORGE_OT_extrude_interactive,
+    FORGE_OT_bevel_interactive,
+    FORGE_OT_select_topology_path,
+    FORGE_OT_extrude_options,
+    FORGE_OT_bevel_options,
+    FORGE_OT_inset_options,
+    FORGE_OT_bridge_options,
+    FORGE_OT_edges_to_curve,
+    FORGE_OT_sweep_face_curve,
+    FORGE_OT_curve_bevel_setup,
+    FORGE_OT_convert_curve_mesh,
+    FORGE_OT_circularize_components,
+    FORGE_OT_make_live,
+    FORGE_OT_remove_live,
+    FORGE_OT_quad_draw_clear_dots,
+    FORGE_OT_quad_draw_separate_mesh,
+    FORGE_OT_quad_draw_modal,
+    FORGE_OT_freeze_transforms,
+    FORGE_OT_center_pivot,
+    FORGE_OT_mesh_separate,
+    FORGE_OT_delete_history,
+    FORGE_OT_smooth_preview,
+    FORGE_OT_xray_toggle,
+    FORGE_OT_open_dev_log,
+    FORGE_OT_restore_viewport,
+    FORGE_OT_export_diagnostics,
+    FORGE_OT_camera_image_plane,
+    FORGE_OT_remove_camera_image_plane,
+    FORGE_OT_view_active_camera,
+    FORGE_OT_about,
+    FORGE_MT_create,
+    FORGE_MT_modify,
+    FORGE_MT_select,
+    FORGE_MT_display,
+    FORGE_MT_mesh,
+    FORGE_MT_edit_mesh,
+    FORGE_MT_deform,
+    FORGE_MT_windows,
+    FORGE_MT_mesh_tools,
+    FORGE_MT_native_modeling_tools,
+    FORGE_MT_native_modifiers,
+    FORGE_MT_mesh_display,
+    FORGE_MT_curves,
+    FORGE_MT_surfaces,
+    FORGE_MT_uv,
+    FORGE_MT_generate,
+    FORGE_MT_cache,
+    FORGE_MT_component_pie,
+    FORGE_MT_modeling_pie,
+    FORGE_MT_context_actions_pie,
+    FORGE_MT_quad_draw_options_pie,
+    FORGE_MT_ui_profile,
+    FORGE_MT_maya_menu_set,
+    FORGE_MT_zbrush_brushes,
+    FORGE_MT_zbrush_subtool,
+    FORGE_MT_rigging,
+    FORGE_MT_animation,
+    FORGE_MT_fx,
+    FORGE_MT_rendering,
+    FORGE_PT_channel_box,
+    FORGE_PT_modeling,
+    FORGE_PT_camera_image_planes,
+    FORGE_PT_diagnostics,
+)
+
+
+def register():
+    if not (5, 2, 0) <= bpy.app.version < (5, 4, 0):
+        raise RuntimeError("FormForge UI 0.95.0 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
+    # Register the embedded Maya engine first. Its AddonPreferences class is
+    # the single preferences owner for the combined FormForge extension.
+    maya_workflow_kit.register()
+    maya_scene_io.register()
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    mesh_display.register()
+    sculpt.register()
+    bpy.types.Scene.formforge_ui_profile = EnumProperty(
+        name="Interface",
+        items=(
+            ("BLENDER", "Blender", "Default Blender interface and hotkeys"),
+            ("MAYA", "Maya", "Maya-style workflow"),
+            ("ZBRUSH", "ZBrush", "ZBrush-style workflow"),
+        ),
+        default="MAYA",
+    )
+    bpy.types.Scene.formforge_maya_menu_set = EnumProperty(
+        name="Maya Menu Set",
+        items=(
+            ("MODELING", "Modeling", "Modeling menus and shelf"),
+            ("RIGGING", "Rigging", "Rigging menus and shelf"),
+            ("ANIMATION", "Animation", "Animation menus and shelf"),
+            ("FX", "FX", "FX menus and shelf"),
+            ("RENDERING", "Rendering", "Rendering menus and shelf"),
+        ),
+        default="MODELING",
+    )
+    bpy.types.Scene.formforge_maya_shelf_tab = EnumProperty(
+        name="Shelf",
+        items=(
+            ("CURVES", "Curves", "Curve creation and curve-driven modelling"),
+            ("SURFACES", "Surfaces", "Sweep, conversion and surface tools"),
+            ("POLY", "Poly Modeling", "Polygon creation and editing tools"),
+            ("RIGGING", "Rigging", "Skeleton, skinning, constraints and deformers"),
+            ("ANIMATION", "Animation", "Keys, playback, poses and baking"),
+            ("SCULPT", "Sculpting", "Switch to the ZBrush sculpt profile"),
+            ("UV", "UV Editing", "UV projection and editing"),
+        ),
+        default="POLY",
+    )
+    bpy.types.Scene.formforge_maya_panel_side = EnumProperty(
+        name="Maya Panel Side",
+        items=(("LEFT", "Left", "Dock on the left"), ("RIGHT", "Right", "Dock on the right")),
+        default="RIGHT",
+    )
+    bpy.types.Scene.formforge_zbrush_panel_side = EnumProperty(
+        name="ZBrush Panel Side",
+        items=(("LEFT", "Left", "Dock on the left"), ("RIGHT", "Right", "Dock on the right")),
+        default="RIGHT",
+    )
+    bpy.types.Scene.formforge_live_surface = PointerProperty(
+        name="FormForge Live Surface",
+        description="Mesh used as the stable Quad Draw projection surface",
+        type=bpy.types.Object,
+        poll=_poll_live_mesh,
+    )
+    bpy.types.Scene.formforge_quad_auto_weld = BoolProperty(
+        name="Auto-weld", default=True,
+        description="Weld Quad Draw vertices when a tweak or extension enters the pixel tolerance",
+    )
+    bpy.types.Scene.formforge_quad_weld_tolerance = FloatProperty(
+        name="Auto-weld Tolerance", default=14.0, min=1.0, max=100.0,
+        description="Screen-space distance in pixels for Quad Draw vertex welding",
+    )
+    bpy.types.Scene.formforge_quad_symmetry = BoolProperty(
+        name="Quad Draw Symmetry", default=False,
+        description="Mirror Quad Draw topology across the live object's selected local axis",
+    )
+    bpy.types.Scene.formforge_quad_symmetry_axis = EnumProperty(
+        name="Symmetry Axis",
+        items=(("X", "X", "Object X"), ("Y", "Y", "Object Y"), ("Z", "Z", "Object Z")),
+        default="X",
+    )
+    bpy.types.Scene.formforge_quad_extend_mode = EnumProperty(
+        name="Quad Draw Extend",
+        items=(
+            ("EDGE", "Edge", "Extend one boundary edge"),
+            ("LOOP", "Loop", "Extend a continuous regular quad-flow loop"),
+            ("BORDER", "Border", "Extend the complete connected open border"),
+        ),
+        default="EDGE",
+    )
+    bpy.types.Scene.formforge_quad_soft_selection = BoolProperty(
+        name="Quad Draw Soft Selection", default=False,
+        description="Use connected topology falloff for Quad Draw tweak and relax strokes",
+    )
+    bpy.types.Scene.formforge_quad_soft_radius = IntProperty(
+        name="Soft Selection Rings", default=3, min=1, max=20,
+        description="Number of connected topology rings influenced by Quad Draw soft selection",
+    )
+    bpy.types.Scene.formforge_quad_relax_strength = FloatProperty(
+        name="Relax Strength", default=0.18, min=0.01, max=0.8,
+        description="Strength applied on each Quad Draw smooth/relax update",
+    )
+    bpy.types.Scene.formforge_quad_creation_mode = EnumProperty(
+        name="Quad Draw Creation",
+        items=(
+            ("DOTS", "Quad Draw", "Place dots and commit faces with Shift"),
+            ("STROKES", "Guide Strips", "Draw two guides and fill an even conforming quad strip"),
+            ("CONTOURS", "Contours", "Draw cross-section cuts around fingers, limbs, horns, and similar forms"),
+        ),
+        default="DOTS",
+    )
+    bpy.types.Scene.formforge_quad_strip_segments = IntProperty(
+        name="Along Guide", default=8, min=1, max=128,
+        description="Number of quad columns sampled along a guide stroke",
+    )
+    bpy.types.Scene.formforge_quad_strip_rows = IntProperty(
+        name="Loops Between", default=4, min=0, max=64,
+        description="Number of intermediate edge loops generated between the two guide strokes",
+    )
+    bpy.types.Scene.formforge_quad_border_detect_px = FloatProperty(
+        name="Border Detection", default=120.0, min=28.0, max=300.0,
+        soft_min=40.0, soft_max=200.0,
+        description="Maximum screen-space distance for using a nearby open border as a strip guide",
+    )
+    bpy.types.Scene.formforge_quad_clear_request = IntProperty(
+        name="Quad Draw Clear Request", default=0, options={"HIDDEN"},
+    )
+    bpy.types.Scene.formforge_quad_contour_vertices = IntProperty(
+        name="Vertices per Contour", default=12, min=4, max=128,
+        description="Vertex count for a new unconnected contour loop",
+    )
+    bpy.types.Scene.formforge_quad_auto_bridge_contours = BoolProperty(
+        name="Auto Bridge Contours", default=True,
+        description="Bridge each compatible contour cut to the preceding contour loop",
+    )
+    bpy.types.Scene.formforge_multicut_snap_step = FloatProperty(
+        name="Snap Step %", default=10.0, min=1.0, max=100.0, subtype="PERCENTAGE"
+    )
+    bpy.types.Scene.formforge_multicut_force_cage = BoolProperty(
+        name="Force Cage + Smooth", default=False
+    )
+    bpy.types.Scene.formforge_multicut_smoothing_angle = FloatProperty(
+        name="Smoothing Angle", default=180.0, min=0.0, max=180.0
+    )
+    bpy.types.Scene.formforge_multicut_edge_flow = BoolProperty(
+        name="Edge Flow", default=False
+    )
+    bpy.types.Scene.formforge_multicut_subdivisions = IntProperty(
+        name="Subdivisions", default=1, min=1, max=32
+    )
+    bpy.types.Scene.formforge_multicut_ignore_backfaces = BoolProperty(
+        name="Ignore Backfaces", default=False
+    )
+    bpy.types.Scene.formforge_multicut_delete_faces = BoolProperty(
+        name="Delete Faces", default=False
+    )
+    bpy.types.Scene.formforge_multicut_extract_faces = BoolProperty(
+        name="Extract Faces", default=False
+    )
+    bpy.types.Scene.formforge_multicut_slice_plane = EnumProperty(
+        name="Slice Along Plane",
+        items=(("YZ", "YZ", "Slice perpendicular to X"), ("ZX", "ZX", "Slice perpendicular to Y"), ("XY", "XY", "Slice perpendicular to Z")),
+        default="YZ",
+    )
+    bpy.types.VIEW3D_MT_editor_menus.draw = draw_maya_menus
+    bpy.types.TOPBAR_MT_editor_menus.draw = draw_formforge_topbar
+    # The Maya-style shelf belongs in Blender's dedicated Tool Header.  The
+    # previous main-header registration followed a separator spacer, which
+    # pushed the entire shelf off-screen on ordinary viewport widths.
+    # Prepend so the Maya shelf receives a stable allocation before Blender's
+    # contextual tool settings. Appending left it squeezed into the final few
+    # pixels at the top-left/top-right depending on workspace width.
+    bpy.types.VIEW3D_HT_tool_header.prepend(draw_shelf)
+    bpy.types.TEXT_HT_header.append(draw_text_header)
+    bpy.types.TOPBAR_MT_help.draw = draw_formforge_help
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig:
+        keymap = keyconfig.keymaps.new(name="3D View", space_type="VIEW_3D")
+        for key, mode in (
+            ("F8", "OBJECT"),
+            ("F9", "VERT"),
+            ("F10", "EDGE"),
+            ("F11", "FACE"),
+        ):
+            item = keymap.keymap_items.new("formforge.component_mode", key, "PRESS")
+            item.properties.mode = mode
+            _ADDON_KEYMAPS.append((keymap, item))
+        item = keymap.keymap_items.new(
+            "formforge.quad_draw", "Q", "PRESS", ctrl=True, shift=True, head=True
+        )
+        _ADDON_KEYMAPS.append((keymap, item))
+        item = keymap.keymap_items.new(
+            "formforge.quad_draw_clear_dots", "BACK_SPACE", "PRESS",
+            ctrl=True, alt=True, head=True,
+        )
+        _ADDON_KEYMAPS.append((keymap, item))
+        # Native context menus live in mode-specific maps, which take priority
+        # over the generic 3D View map. Register FormForge marking menus in the
+        # same maps so right-click consistently behaves like Maya.
+        for keymap_name, space_type in (
+            ("Object Mode", "EMPTY"),
+            ("Mesh", "EMPTY"),
+        ):
+            mode_keymap = keyconfig.keymaps.new(
+                name=keymap_name, space_type=space_type, region_type="WINDOW"
+            )
+            if keymap_name == "Mesh":
+                item = mode_keymap.keymap_items.new(
+                    "formforge.select_connected_faces", "LEFTMOUSE", "DOUBLE_CLICK",
+                    head=True,
+                )
+                _ADDON_KEYMAPS.append((mode_keymap, item))
+                # Selection tools use higher-priority tool keymaps. Register
+                # Maya face-shell double-click there too, ahead of Blender's
+                # native loop/ring double-click action.
+                for tool_map_name in (
+                    "3D View Tool: Edit Mesh, Select",
+                    "3D View Tool: Edit Mesh, Select Box",
+                    "3D View Tool: Edit Mesh, Select Circle",
+                    "3D View Tool: Edit Mesh, Select Lasso",
+                ):
+                    tool_keymap = keyconfig.keymaps.new(
+                        name=tool_map_name,
+                        space_type="VIEW_3D",
+                        region_type="WINDOW",
+                        tool=True,
+                    )
+                    tool_item = tool_keymap.keymap_items.new(
+                        "formforge.select_connected_faces",
+                        "LEFTMOUSE",
+                        "DOUBLE_CLICK",
+                        head=True,
+                    )
+                    _ADDON_KEYMAPS.append((tool_keymap, tool_item))
+                item = mode_keymap.keymap_items.new(
+                    "formforge.multicut_ctrl_loop", "LEFTMOUSE", "PRESS",
+                    ctrl=True, head=True,
+                )
+                _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "formforge.maya_dolly", "RIGHTMOUSE", "PRESS", alt=True, head=True
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "formforge.toggle_soft_selection", "B", "PRESS", head=True
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "formforge.toggle_isolate_selected", "ONE", "PRESS", ctrl=True, head=True
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "wm.call_menu_pie", "RIGHTMOUSE", "PRESS", head=True
+            )
+            item.properties.name = "FORGE_MT_component_pie"
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "wm.call_menu_pie", "RIGHTMOUSE", "PRESS", shift=True, head=True
+            )
+            item.properties.name = "FORGE_MT_modeling_pie"
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "wm.call_menu_pie", "RIGHTMOUSE", "PRESS",
+                ctrl=True, shift=True, head=True,
+            )
+            item.properties.name = "FORGE_MT_context_actions_pie"
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "formforge.select_tool", "Q", "PRESS"
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            item = mode_keymap.keymap_items.new(
+                "formforge.repeat_last", "G", "PRESS"
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            # V uses the integrated Maya axis-aware point-snap modal. X and C
+            # retain the existing temporary grid/curve snap state handler.
+            item = mode_keymap.keymap_items.new(
+                "formforge.maya_axis_point_snap", "V", "PRESS", head=True
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            # Maya owns D in both Object and Edit Mesh contexts.  This prevents
+            # Blender's Grease Pencil/Annotate D binding from intercepting it.
+            item = mode_keymap.keymap_items.new(
+                "formforge.maya_component_pivot", "D", "PRESS", head=True
+            )
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            # Grease Pencil/Annotate remains available in Maya mode on Alt+Shift+D.
+            item = mode_keymap.keymap_items.new(
+                "wm.tool_set_by_id", "D", "PRESS", alt=True, shift=True, head=True
+            )
+            item.properties.name = "builtin.annotate"
+            _ADDON_KEYMAPS.append((mode_keymap, item))
+            hold_controls = [("X", "GRID"), ("C", "CURVE")]
+            for key, control in hold_controls:
+                item = mode_keymap.keymap_items.new(
+                    "formforge.maya_hold_control", key, "PRESS", head=True
+                )
+                item.properties.control = control
+                _ADDON_KEYMAPS.append((mode_keymap, item))
+    if _load_handler not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_load_handler)
+    if not bpy.app.background and not bpy.app.timers.is_registered(_brand_native_windows):
+        bpy.app.timers.register(_brand_native_windows, first_interval=0.5, persistent=True)
+    if not bpy.app.background and not bpy.app.timers.is_registered(_apply_formforge_startup):
+        bpy.app.timers.register(_apply_formforge_startup, first_interval=0.8)
+    # FormForge starts in Maya profile. Enable the complete imported engine
+    # only after its operators and FormForge's scene profile are registered.
+    _set_formforge_keymaps_enabled(False)
+    _sync_profile_engine()
+    log_event(
+        "INFO",
+        "FormForge add-on registered",
+        addon_version=ADDON_VERSION,
+        blender=bpy.app.version_string,
+    )
+
+
+def unregister():
+    if bpy.app.timers.is_registered(_sync_profile_engine):
+        bpy.app.timers.unregister(_sync_profile_engine)
+    # Remove the imported Maya keymaps, menus, handlers and operators before
+    # FormForge tears down shared UI state. ZBrush teardown remains unchanged.
+    try:
+        maya_scene_io.unregister()
+    except Exception:
+        traceback.print_exc()
+    try:
+        maya_workflow_kit.unregister()
+    except Exception:
+        traceback.print_exc()
+    sculpt.unregister()
+    mesh_display.unregister()
+    if hasattr(bpy.types.Scene, "formforge_live_surface"):
+        try:
+            _unlock_live_surface(bpy.context.scene.formforge_live_surface)
+        except Exception:
+            pass
+    for property_name in (
+        "formforge_ui_profile", "formforge_maya_menu_set", "formforge_maya_shelf_tab",
+        "formforge_maya_panel_side", "formforge_zbrush_panel_side",
+        "formforge_quad_auto_weld", "formforge_quad_weld_tolerance",
+        "formforge_quad_symmetry", "formforge_quad_symmetry_axis",
+        "formforge_quad_extend_mode", "formforge_quad_soft_selection",
+        "formforge_quad_soft_radius", "formforge_quad_relax_strength",
+        "formforge_quad_creation_mode", "formforge_quad_strip_segments",
+        "formforge_quad_strip_rows", "formforge_quad_border_detect_px",
+        "formforge_quad_clear_request", "formforge_quad_contour_vertices",
+        "formforge_quad_auto_bridge_contours",
+        "formforge_multicut_snap_step", "formforge_multicut_force_cage",
+        "formforge_multicut_smoothing_angle", "formforge_multicut_edge_flow",
+        "formforge_multicut_subdivisions", "formforge_multicut_ignore_backfaces",
+        "formforge_multicut_delete_faces", "formforge_multicut_extract_faces",
+        "formforge_multicut_slice_plane",
+    ):
+        if hasattr(bpy.types.Scene, property_name):
+            delattr(bpy.types.Scene, property_name)
+    if bpy.app.timers.is_registered(_apply_formforge_startup):
+        bpy.app.timers.unregister(_apply_formforge_startup)
+    if bpy.app.timers.is_registered(_brand_native_windows):
+        bpy.app.timers.unregister(_brand_native_windows)
+    if _load_handler in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_load_handler)
+    bpy.types.TOPBAR_MT_help.draw = _ORIGINAL_HELP_DRAW
+    bpy.types.TOPBAR_MT_editor_menus.draw = _ORIGINAL_TOPBAR_DRAW
+    bpy.types.VIEW3D_MT_editor_menus.draw = _ORIGINAL_VIEW3D_MENU_DRAW
+    for keymap, item in _ADDON_KEYMAPS:
+        keymap.keymap_items.remove(item)
+    _ADDON_KEYMAPS.clear()
+    for owner, callback in (
+        (bpy.types.TEXT_HT_header, draw_text_header),
+        (bpy.types.VIEW3D_HT_tool_header, draw_shelf),
+    ):
+        try:
+            owner.remove(callback)
+        except Exception:
+            pass
+    for cls in reversed(CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            traceback.print_exc()
+    if hasattr(bpy.types.Scene, "formforge_live_surface"):
+        del bpy.types.Scene.formforge_live_surface
+
+
+if __name__ == "__main__":
+    register()

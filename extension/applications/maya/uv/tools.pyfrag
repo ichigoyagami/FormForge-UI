@@ -1,0 +1,155 @@
+class FORGE_OT_open_uv_editor(bpy.types.Operator):
+    bl_idname = "formforge.open_uv_editor"
+    bl_label = "UV Editor"
+    bl_description = "Open Blender's native UV Editor in the current area"
+
+    def execute(self, context):
+        if not context.area:
+            return {"CANCELLED"}
+        context.area.type = "IMAGE_EDITOR"
+        try:
+            context.area.ui_type = "UV"
+        except TypeError:
+            pass
+        return {"FINISHED"}
+
+
+class FORGE_OT_open_uv_sets(bpy.types.Operator):
+    bl_idname = "formforge.open_uv_sets"
+    bl_label = "UV Set Editor"
+    bl_description = "Open mesh data properties where Blender UV maps are managed"
+
+    def execute(self, context):
+        if not context.area or not context.active_object or context.active_object.type != "MESH":
+            self.report({"WARNING"}, "Select a mesh object")
+            return {"CANCELLED"}
+        context.area.type = "PROPERTIES"
+        context.area.spaces.active.context = "DATA"
+        return {"FINISHED"}
+
+
+class FORGE_OT_checker_shader(bpy.types.Operator):
+    bl_idname = "formforge.assign_checker_shader"
+    bl_label = "Assign Checker Shader"
+    bl_description = "Assign a reusable UV checker material to selected mesh objects"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        material = bpy.data.materials.get("FormForge UV Checker")
+        if material is None:
+            material = bpy.data.materials.new("FormForge UV Checker")
+            material.use_nodes = True
+            nodes = material.node_tree.nodes
+            links = material.node_tree.links
+            checker = nodes.new("ShaderNodeTexChecker")
+            checker.name = "FormForge Checker"
+            checker.inputs["Color1"].default_value = (0.055, 0.055, 0.055, 1.0)
+            checker.inputs["Color2"].default_value = (0.12, 0.48, 0.64, 1.0)
+            checker.inputs["Scale"].default_value = 16.0
+            bsdf = nodes.get("Principled BSDF")
+            if bsdf:
+                links.new(checker.outputs["Color"], bsdf.inputs["Base Color"])
+                bsdf.inputs["Roughness"].default_value = 0.72
+        assigned = 0
+        for obj in context.selected_objects:
+            if obj.type != "MESH":
+                continue
+            if material.name not in obj.data.materials:
+                obj.data.materials.append(material)
+            assigned += 1
+        self.report({"INFO"}, f"Checker shader assigned to {assigned} mesh object(s)")
+        return {"FINISHED"}
+
+
+class FORGE_OT_uv_project(bpy.types.Operator):
+    bl_idname = "formforge.uv_project"
+    bl_label = "UV Projection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    method: EnumProperty(
+        items=(
+            ("AUTOMATIC", "Automatic", "Smart projection"),
+            ("BEST_PLANE", "Best Plane", "Project from the current view"),
+            ("CAMERA", "Camera-based", "Project from the camera view"),
+            ("CONTOUR", "Contour Stretch", "Unwrap then minimize stretch"),
+            ("NORMAL", "Normal-based", "Angle-based unwrap"),
+            ("CYLINDER", "Cylindrical", "Cylinder projection"),
+            ("PLANAR", "Planar", "Project from current view"),
+            ("SPHERE", "Spherical", "Sphere projection"),
+        ),
+        default="AUTOMATIC",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    def execute(self, _context):
+        if self.method == "AUTOMATIC":
+            bpy.ops.uv.smart_project()
+        elif self.method in {"BEST_PLANE", "PLANAR"}:
+            bpy.ops.uv.project_from_view(orthographic=self.method == "PLANAR")
+        elif self.method == "CAMERA":
+            bpy.ops.uv.project_from_view(camera_bounds=True, correct_aspect=True)
+        elif self.method == "CONTOUR":
+            bpy.ops.uv.unwrap(method="ANGLE_BASED")
+            bpy.ops.uv.minimize_stretch(iterations=10)
+        elif self.method == "NORMAL":
+            bpy.ops.uv.unwrap(method="ANGLE_BASED")
+        elif self.method == "CYLINDER":
+            bpy.ops.uv.cylinder_project()
+        elif self.method == "SPHERE":
+            bpy.ops.uv.sphere_project()
+        log_event("INFO", "UV projection applied", method=self.method)
+        return {"FINISHED"}
+
+
+class FORGE_OT_uv_seam_action(bpy.types.Operator):
+    bl_idname = "formforge.uv_seam_action"
+    bl_label = "UV Seam Action"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(
+        items=(("AUTO", "Auto Seams", "Create seams from a smart projection"), ("CUT", "Cut UV Edges", "Mark selected edges as seams"), ("SEW", "Sew UV Edges", "Clear seams and unwrap"), ("SPLIT", "Split UVs", "Split selected UV coordinates along selected edges"), ("DELETE", "Delete UVs", "Collapse selected UV coordinates to an unmapped point"), ("MERGE", "Merge UVs", "Weld selected UV coordinates")),
+        default="CUT",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    def execute(self, _context):
+        if self.action == "AUTO":
+            bpy.ops.uv.smart_project()
+            bpy.ops.uv.seams_from_islands(mark_seams=True)
+        elif self.action == "CUT":
+            bpy.ops.mesh.mark_seam(clear=False)
+        elif self.action == "SEW":
+            bpy.ops.mesh.mark_seam(clear=True)
+            bpy.ops.uv.unwrap(method="ANGLE_BASED")
+        elif self.action == "SPLIT":
+            bpy.ops.mesh.mark_seam(clear=False)
+            bpy.ops.uv.unwrap(method="ANGLE_BASED")
+        elif self.action in {"DELETE", "MERGE"}:
+            obj = bpy.context.edit_object
+            bm = bmesh.from_edit_mesh(obj.data)
+            layer = bm.loops.layers.uv.verify()
+            loops = [
+                loop for face in bm.faces if face.select for loop in face.loops
+                if loop.vert.select
+            ]
+            if self.action == "DELETE":
+                for loop in loops:
+                    loop[layer].uv = (0.0, 0.0)
+                    loop[layer].pin_uv = False
+            elif loops:
+                average = sum(
+                    (loop[layer].uv.copy() for loop in loops), Vector((0.0, 0.0))
+                ) / len(loops)
+                for loop in loops:
+                    loop[layer].uv = average
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        log_event("INFO", "UV seam action", action=self.action)
+        return {"FINISHED"}
+
+

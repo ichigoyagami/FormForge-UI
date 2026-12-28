@@ -1,0 +1,806 @@
+
+def _formforge_view3d_window(context):
+    """Return a VIEW_3D area and its WINDOW region for modal mesh operators."""
+    screen = getattr(context, "screen", None)
+    area = (
+        context.area
+        if context.area is not None and context.area.type == "VIEW_3D"
+        else None
+    )
+    if area is None and screen is not None:
+        area = next(
+            (candidate for candidate in screen.areas if candidate.type == "VIEW_3D"),
+            None,
+        )
+    region = next(
+        (candidate for candidate in area.regions if candidate.type == "WINDOW"),
+        None,
+    ) if area is not None else None
+    return area, region
+
+
+def _formforge_invoke_view3d(context, operator, *, label):
+    """Invoke a native modal operator in the viewport and preserve its result."""
+    area, region = _formforge_view3d_window(context)
+    if area is None or region is None:
+        log_event("ERROR", f"{label} has no 3D Viewport WINDOW region")
+        return {"CANCELLED"}
+    try:
+        with context.temp_override(
+            area=area,
+            region=region,
+            space_data=area.spaces.active,
+        ):
+            result = operator("INVOKE_DEFAULT")
+        log_event("INFO", f"{label} native operator returned", result=sorted(result))
+        return result
+    except (RuntimeError, TypeError) as exc:
+        log_event("ERROR", f"{label} native operator failed", error=str(exc))
+        return {"CANCELLED"}
+
+
+class FORGE_OT_multi_cut(bpy.types.Operator):
+    bl_idname = "formforge.multi_cut"
+    bl_label = "Multi-Cut"
+    bl_description = "Start the interactive multi-cut tool on the active mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def _start_native_knife(self, context):
+        """Start Knife only when the current event is inside the viewport canvas."""
+        area, region = _formforge_view3d_window(context)
+        if area is None or region is None:
+            self.report({"ERROR"}, "Multi-Cut needs an open 3D Viewport")
+            log_event("ERROR", "Multi-Cut has no 3D Viewport WINDOW region")
+            return {"CANCELLED"}
+        try:
+            with context.temp_override(
+                area=area,
+                region=region,
+                space_data=area.spaces.active,
+            ):
+                bpy.ops.wm.tool_set_by_id(name="builtin.knife")
+                result = bpy.ops.mesh.knife_tool("INVOKE_DEFAULT")
+            log_event(
+                "INFO", "Multi-Cut native operator returned",
+                result=sorted(result),
+                snap_step=context.scene.formforge_multicut_snap_step,
+                ignore_backfaces=context.scene.formforge_multicut_ignore_backfaces,
+            )
+            if "CANCELLED" in result:
+                self.report({"ERROR"}, "Blender cancelled Multi-Cut; check mesh edit context")
+                return {"CANCELLED"}
+            else:
+                self.report({"INFO"}, "Multi-Cut: LMB points, Enter commit, Esc cancel")
+                # Blender's Knife operator owns the continuing modal session.
+                # Retire the FormForge launcher so it cannot intercept Knife's
+                # subsequent clicks, Enter, or Esc events.
+                return {"FINISHED"}
+        except (RuntimeError, TypeError) as exc:
+            self.report({"ERROR"}, f"Multi-Cut failed to start: {exc}")
+            log_event("ERROR", "Multi-Cut native operator failed", error=str(exc))
+            return {"CANCELLED"}
+
+    def modal(self, context, event):
+        # A sidebar/menu click carries UI-region mouse coordinates.  Starting
+        # Knife with that event makes Blender place its first interaction
+        # outside the canvas.  Wait until the pointer actually enters the
+        # viewport WINDOW, then hand control to Blender's native modal tool.
+        if event.type == "ESC":
+            context.workspace.status_text_set(None)
+            return {"CANCELLED"}
+        if (
+            context.area is not None
+            and context.area.type == "VIEW_3D"
+            and context.region is not None
+            and context.region.type == "WINDOW"
+            and event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}
+        ):
+            context.workspace.status_text_set(None)
+            log_event("INFO", "Multi-Cut viewport handoff")
+            self._awaiting_viewport = False
+            return self._start_native_knife(context)
+        return {"PASS_THROUGH"}
+
+    def invoke(self, context, _event):
+        if not context.active_object or context.active_object.type != "MESH":
+            self.report({"WARNING"}, "Select a polygon mesh first")
+            return {"CANCELLED"}
+        if context.mode != "EDIT_MESH":
+            try:
+                bpy.ops.object.mode_set(mode="EDIT")
+            except RuntimeError as exc:
+                self.report({"ERROR"}, f"Could not enter Mesh Edit Mode: {exc}")
+                log_event("ERROR", "Multi-Cut could not enter Edit Mode", error=str(exc))
+                return {"CANCELLED"}
+        if context.scene.formforge_multicut_force_cage:
+            for modifier in context.active_object.modifiers:
+                if modifier.type == "SUBSURF":
+                    modifier.show_viewport = True
+                    modifier.show_on_cage = True
+        try:
+            tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
+            properties = tool.operator_properties("mesh.knife_tool")
+            properties.use_occlude_geometry = context.scene.formforge_multicut_ignore_backfaces
+            properties.angle_snapping_increment = math.radians(
+                max(1.0, context.scene.formforge_multicut_snap_step)
+            )
+        except Exception as exc:
+            log_event("WARNING", "Knife settings could not be preloaded", error=str(exc))
+
+        if context.region is not None and context.region.type == "WINDOW":
+            return self._start_native_knife(context)
+
+        self._awaiting_viewport = True
+        context.window_manager.modal_handler_add(self)
+        context.workspace.status_text_set(
+            "Multi-Cut ready — move the pointer into the 3D viewport"
+        )
+        self.report({"INFO"}, "Move the pointer into the viewport to begin Multi-Cut")
+        log_event("INFO", "Multi-Cut waiting for viewport handoff")
+        return {"RUNNING_MODAL"}
+
+
+class FORGE_OT_multicut_loop(bpy.types.Operator):
+    bl_idname = "formforge.multicut_loop"
+    bl_label = "Insert Edge Loop"
+    bl_description = "Insert one or more edge loops using Blender's native Loop Cut"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    def invoke(self, context, _event):
+        cuts = context.scene.formforge_multicut_subdivisions
+        area, region = _formforge_view3d_window(context)
+        if area is None or region is None:
+            self.report({"ERROR"}, "Insert Edge Loop needs an open 3D Viewport")
+            return {"CANCELLED"}
+        try:
+            with context.temp_override(
+                area=area,
+                region=region,
+                space_data=area.spaces.active,
+            ):
+                result = bpy.ops.mesh.loopcut_slide(
+                    "INVOKE_DEFAULT", MESH_OT_loopcut={"number_cuts": cuts}
+                )
+            log_event(
+                "INFO", "Insert Edge Loop native operator returned",
+                result=sorted(result), subdivisions=cuts,
+            )
+            return result
+        except (RuntimeError, TypeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            log_event("ERROR", "Insert Edge Loop native operator failed", error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_multicut_ctrl_loop(bpy.types.Operator):
+    bl_idname = "formforge.multicut_ctrl_loop"
+    bl_label = "Multi-Cut Insert Edge Loop"
+    bl_description = "Insert an edge loop with Ctrl+Left Click while Multi-Cut is active"
+    bl_options = {"INTERNAL", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if context.mode != "EDIT_MESH" or context.area is None or context.area.type != "VIEW_3D":
+            return False
+        try:
+            tool = context.workspace.tools.from_space_view3d_mode(context.mode, create=False)
+            return tool is not None and tool.idname == "builtin.knife"
+        except Exception:
+            return False
+
+    def invoke(self, context, _event):
+        cuts = context.scene.formforge_multicut_subdivisions
+        try:
+            result = bpy.ops.mesh.loopcut_slide(
+                "INVOKE_DEFAULT", MESH_OT_loopcut={"number_cuts": cuts}
+            )
+            log_event("INFO", "Multi-Cut Ctrl+LMB edge loop", subdivisions=cuts)
+            return result
+        except RuntimeError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_multicut_slice(bpy.types.Operator):
+    bl_idname = "formforge.multicut_slice"
+    bl_label = "Slice Along Plane"
+    bl_description = "Slice selected geometry along the configured local axis plane"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    def execute(self, context):
+        normal = {
+            "YZ": (1.0, 0.0, 0.0),
+            "ZX": (0.0, 1.0, 0.0),
+            "XY": (0.0, 0.0, 1.0),
+        }[context.scene.formforge_multicut_slice_plane]
+        try:
+            bpy.ops.mesh.bisect(
+                plane_co=(0.0, 0.0, 0.0), plane_no=normal,
+                use_fill=False,
+                clear_inner=context.scene.formforge_multicut_delete_faces,
+                clear_outer=False,
+                threshold=0.0001,
+            )
+            if context.scene.formforge_multicut_extract_faces:
+                obj = context.edit_object
+                bm = bmesh.from_edit_mesh(obj.data)
+                normal_vector = Vector(normal)
+                for face in bm.faces:
+                    face.select = face.calc_center_median().dot(normal_vector) > 0.0001
+                bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+                bpy.ops.mesh.separate(type="SELECTED")
+            log_event(
+                "INFO", "Multi-Cut plane slice",
+                plane=context.scene.formforge_multicut_slice_plane,
+                delete_faces=context.scene.formforge_multicut_delete_faces,
+            )
+            return {"FINISHED"}
+        except RuntimeError as exc:
+            self.report({"ERROR"}, f"Select mesh components before slicing: {exc}")
+            return {"CANCELLED"}
+
+
+class FORGE_OT_select_tool(bpy.types.Operator):
+    bl_idname = "formforge.select_tool"
+    bl_label = "Select Tool"
+    bl_description = "Return to the Select Tool"
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def execute(self, context):
+        if context.mode != "OBJECT" and context.active_object:
+            try:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            except RuntimeError:
+                pass
+        bpy.ops.wm.tool_set_by_id(name="builtin.select_box")
+        log_event("INFO", "Q returned to Select Tool and Object mode")
+        return {"FINISHED"}
+
+
+class FORGE_OT_select_connected_faces(bpy.types.Operator):
+    bl_idname = "formforge.select_connected_faces"
+    bl_label = "Select Connected Face Island"
+    bl_description = "Double-click a face to select every face connected to it"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.mode == "EDIT_MESH" and context.edit_object is not None
+            and context.scene.tool_settings.mesh_select_mode[2]
+        )
+
+    def invoke(self, context, event):
+        obj = context.edit_object
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        bm.faces.index_update()
+
+        # A Blender DOUBLE_CLICK is delivered after the first click has already
+        # made the face under the pointer active.  Use that edit-mesh state as
+        # the authoritative seed.  Re-ray-casting the edit object here used a
+        # polygon index that could disagree with the live BMesh and allowed the
+        # event to fall through to Blender's face-loop/ring selection.
+        seed = None
+        active = bm.select_history.active
+        if isinstance(active, bmesh.types.BMFace) and active.is_valid:
+            seed = active
+        elif bm.faces.active is not None and bm.faces.active.is_valid:
+            seed = bm.faces.active
+        else:
+            selected_faces = [face for face in bm.faces if face.select]
+            if len(selected_faces) == 1:
+                seed = selected_faces[0]
+
+        # Guarded fallback for configurations whose Select tool does not add a
+        # face to selection history on the first click.
+        if seed is None and context.region and context.region_data:
+            obj.update_from_editmode()
+            coord = (event.mouse_region_x, event.mouse_region_y)
+            origin = view3d_utils.region_2d_to_origin_3d(
+                context.region, context.region_data, coord
+            )
+            direction = view3d_utils.region_2d_to_vector_3d(
+                context.region, context.region_data, coord
+            )
+            inverse = obj.matrix_world.inverted_safe()
+            local_origin = inverse @ origin
+            local_direction = (inverse.to_3x3() @ direction).normalized()
+            hit, _location, _normal, face_index = obj.ray_cast(
+                local_origin, local_direction
+            )
+            if hit and 0 <= face_index < len(bm.faces):
+                candidate = bm.faces[face_index]
+                if candidate.is_valid and not candidate.hide:
+                    seed = candidate
+
+        if seed is None:
+            log_event("WARNING", "Face shell double-click had no valid seed face")
+            return {"FINISHED"}
+
+        if not event.shift:
+            for face in bm.faces:
+                face.select = False
+        stack = [seed]
+        visited = set()
+        while stack:
+            face = stack.pop()
+            if face in visited or face.hide:
+                continue
+            visited.add(face)
+            face.select = True
+            for edge in face.edges:
+                stack.extend(
+                    linked for linked in edge.link_faces
+                    if linked not in visited and not linked.hide
+                )
+        bm.faces.active = seed
+        bm.select_history.clear()
+        bm.select_history.add(seed)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        log_event(
+            "INFO", "Connected face shell selected",
+            faces=len(visited), seed_face=seed.index,
+        )
+        self.report({"INFO"}, f"Selected {len(visited)} connected face(s)")
+        return {"FINISHED"}
+
+
+class FORGE_OT_repeat_last(bpy.types.Operator):
+    bl_idname = "formforge.repeat_last"
+    bl_label = "Repeat Last Command"
+    bl_description = "Repeat the most recently executed command"
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MAYA"
+
+    def execute(self, _context):
+        return bpy.ops.screen.repeat_last()
+
+
+class FORGE_OT_maya_hold_control(bpy.types.Operator):
+    bl_idname = "formforge.maya_hold_control"
+    bl_label = "Maya Hold Control"
+    bl_description = "Hold for Maya-style pivot editing or temporary snapping"
+    bl_options = {"INTERNAL"}
+
+    control: EnumProperty(
+        items=(
+            ("PIVOT", "Pivot", "Edit object pivot with the transform gizmo"),
+            ("VERTEX", "Vertex Snap", "Snap to vertices"),
+            ("GRID", "Grid Snap", "Snap to the increment grid"),
+            ("CURVE", "Curve Snap", "Snap to curve and mesh edges"),
+        )
+    )
+
+    def _activate(self, context):
+        settings = context.scene.tool_settings
+        if self.control == "PIVOT":
+            if context.mode != "OBJECT":
+                return False
+            self.previous_origin = settings.use_transform_data_origin
+            settings.use_transform_data_origin = True
+            try:
+                bpy.ops.wm.tool_set_by_id(name="builtin.move")
+            except RuntimeError:
+                pass
+        else:
+            self.previous_snap = settings.use_snap
+            self.previous_elements = set(settings.snap_elements)
+            self.previous_snap_target = settings.snap_target
+            self.previous_align_rotation = settings.use_snap_align_rotation
+            settings.use_snap = True
+            settings.snap_elements = {
+                "VERTEX": {"VERTEX"},
+                "GRID": {"INCREMENT"},
+                # Blender has no separate curve snap element; EDGE snaps to
+                # evaluated curve/mesh edges and is the closest native match.
+                "CURVE": {"EDGE"},
+            }[self.control]
+            if self.control == "VERTEX":
+                # Maya V snapping moves the transform pivot/source point to a
+                # target vertex. Dragging one gizmo arrow keeps Blender's
+                # native axis constraint, matching Maya's axis-only behavior.
+                settings.snap_target = "CLOSEST"
+                settings.use_snap_align_rotation = False
+            try:
+                bpy.ops.wm.tool_set_by_id(name="builtin.move")
+            except RuntimeError:
+                pass
+            if context.area:
+                context.area.header_text_set(
+                    "V Point Snap: drag the Move gizmo center freely, or an axis to snap only along that axis"
+                )
+        return True
+
+    def _restore(self, context):
+        settings = context.scene.tool_settings
+        if self.control == "PIVOT" and hasattr(self, "previous_origin"):
+            settings.use_transform_data_origin = self.previous_origin
+        elif hasattr(self, "previous_snap"):
+            settings.use_snap = self.previous_snap
+            settings.snap_elements = self.previous_elements
+            settings.snap_target = self.previous_snap_target
+            settings.use_snap_align_rotation = self.previous_align_rotation
+        if context.area:
+            context.area.header_text_set(None)
+            context.area.tag_redraw()
+
+    def invoke(self, context, event):
+        self.activation_key = event.type
+        if not self._activate(context):
+            return {"PASS_THROUGH"}
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type == self.activation_key and event.value == "RELEASE":
+            self._restore(context)
+            return {"FINISHED"}
+        return {"PASS_THROUGH"}
+
+    def cancel(self, context):
+        self._restore(context)
+
+
+class FORGE_OT_extrude_interactive(bpy.types.Operator):
+    bl_idname = "formforge.extrude_interactive"
+    bl_label = "Extrude"
+    bl_description = "Extrude selected components interactively; move the mouse or type a value"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def invoke(self, context, _event):
+        if context.mode != "EDIT_MESH":
+            self.report({"WARNING"}, "Extrude requires Mesh Edit Mode")
+            return {"CANCELLED"}
+        try:
+            # Use FormForge's unified Maya-style polyExtrude session.  It still
+            # delegates geometry changes to Blender's native mesh/transform
+            # operators, but exposes the complete construction state together.
+            log_event("INFO", "Maya-style Extrude operation invoked")
+            return bpy.ops.formforge.extrude_options("INVOKE_DEFAULT")
+        except RuntimeError as exc:
+            self.report({"ERROR"}, "Extrude failed; select mesh components")
+            log_event("ERROR", "Native Extrude operation failed", error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_bevel_interactive(bpy.types.Operator):
+    bl_idname = "formforge.bevel_interactive"
+    bl_label = "Bevel"
+    bl_description = "Bevel selected edges interactively; mouse sets width and wheel sets segments"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            context.mode == "EDIT_MESH"
+            and context.active_object is not None
+            and context.active_object.type == "MESH"
+        )
+
+    def invoke(self, context, _event):
+        obj = context.active_object
+        bm = bmesh.from_edit_mesh(obj.data)
+        select_mode = context.tool_settings.mesh_select_mode
+        if select_mode[0]:
+            has_selection = any(vertex.select and not vertex.hide for vertex in bm.verts)
+        else:
+            # Face-mode bevel also operates through the selected face edges.
+            has_selection = any(edge.select and not edge.hide for edge in bm.edges)
+        if not has_selection:
+            self.report({"WARNING"}, "Select one or more vertices, edges, or faces to bevel")
+            return {"CANCELLED"}
+
+        area, window_region = _formforge_view3d_window(context)
+        if area is None or window_region is None:
+            self.report({"ERROR"}, "Bevel needs an open 3D Viewport")
+            return {"CANCELLED"}
+
+        try:
+            # Sidebar buttons run in the UI region. Blender's modal bevel needs
+            # the viewport WINDOW region for mouse movement, wheel segments,
+            # numeric input and its native redo controls.
+            with context.temp_override(
+                area=area,
+                region=window_region,
+                space_data=area.spaces.active,
+            ):
+                result = bpy.ops.mesh.bevel("INVOKE_DEFAULT")
+            log_event(
+                "INFO",
+                "Native Bevel operation invoked",
+                result=sorted(result),
+                select_mode=tuple(select_mode),
+            )
+            return result
+        except RuntimeError as exc:
+            self.report({"ERROR"}, "Bevel failed; select valid mesh edges")
+            log_event("ERROR", "Native Bevel operation failed", error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_select_topology_path(bpy.types.Operator):
+    bl_idname = "formforge.select_topology_path"
+    bl_label = "Select Loop or Ring"
+    bl_description = "Extend the current component selection across connected quad topology"
+    bl_options = {"REGISTER", "UNDO"}
+
+    path: EnumProperty(items=(
+        ("EDGE_RING", "Edge Ring", "Select opposite edges across quad faces"),
+        ("EDGE_LOOP", "Edge Loop", "Select a connected edge loop"),
+        ("FACE_LOOP", "Face Loop", "Select a connected strip of polygon faces"),
+    ))
+
+    def execute(self, context):
+        if context.mode != "EDIT_MESH":
+            self.report({"WARNING"}, "Enter Mesh Edit Mode and select a component")
+            return {"CANCELLED"}
+        try:
+            if self.path == "FACE_LOOP":
+                context.tool_settings.mesh_select_mode = (False, False, True)
+                bpy.ops.mesh.loop_multi_select(ring=False)
+            else:
+                context.tool_settings.mesh_select_mode = (False, True, False)
+                bpy.ops.mesh.loop_multi_select(ring=self.path == "EDGE_RING")
+            log_event("INFO", "Topology path selected", path=self.path)
+            return {"FINISHED"}
+        except RuntimeError as exc:
+            self.report({"WARNING"}, "Select a valid edge or face on connected quad topology")
+            log_event("ERROR", "Topology selection failed", path=self.path, error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_extrude_options(bpy.types.Operator):
+    bl_idname = "formforge.extrude_options"
+    bl_label = "Extrude Options"
+    bl_description = "Maya-style polyExtrude using Blender-native mesh and transform operations"
+    bl_options = {"REGISTER", "UNDO"}
+
+    local_x: bpy.props.FloatProperty(name="Local Translate X", default=0.0, soft_min=-10.0, soft_max=10.0)
+    local_y: bpy.props.FloatProperty(name="Local Translate Y", default=0.0, soft_min=-10.0, soft_max=10.0)
+    distance: bpy.props.FloatProperty(name="Local Translate Z", default=0.1, soft_min=-10.0, soft_max=10.0)
+    offset: bpy.props.FloatProperty(
+        name="Offset Along Normals", default=0.0, soft_min=-10.0, soft_max=10.0,
+        description="Additional push/pull along the selected region normals",
+    )
+    divisions: bpy.props.IntProperty(
+        name="Divisions", default=1, min=1, max=100,
+        description="Construction divisions along the extrusion",
+    )
+    taper: bpy.props.FloatProperty(
+        name="Taper", default=0.0, min=-0.99, soft_max=4.0,
+        description="Total proportional taper across the extrusion",
+    )
+    twist: bpy.props.FloatProperty(
+        name="Twist", default=0.0, soft_min=-360.0, soft_max=360.0,
+        subtype="ANGLE", unit="ROTATION",
+        description="Total twist across the extrusion",
+    )
+    individual: BoolProperty(
+        name="Keep Faces Together",
+        description="Extrude selected faces as one connected region; turn off for individual faces",
+        default=True,
+    )
+    local_z: BoolProperty(name="Use Local Z / Normals", default=True)
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        region = layout.box()
+        region.label(text="Region", icon="FACESEL")
+        region.prop(self, "individual")
+        transform = layout.box()
+        transform.label(text="Local Transform", icon="ORIENTATION_LOCAL")
+        transform.prop(self, "local_x")
+        transform.prop(self, "local_y")
+        transform.prop(self, "distance")
+        transform.prop(self, "offset")
+        construction = layout.box()
+        construction.label(text="Construction History", icon="MODIFIER")
+        construction.prop(self, "divisions")
+        construction.prop(self, "taper")
+        construction.prop(self, "twist")
+
+    def invoke(self, context, _event):
+        if context.mode != "EDIT_MESH":
+            self.report({"WARNING"}, "Extrude requires selected mesh components")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def execute(self, context):
+        try:
+            if not self.individual:
+                return bpy.ops.mesh.extrude_faces_move(
+                    TRANSFORM_OT_shrink_fatten={"value": self.distance}
+                )
+            steps = max(1, self.divisions)
+            step_translate = (
+                self.local_x / steps,
+                self.local_y / steps,
+                self.distance / steps,
+            )
+            step_offset = self.offset / steps
+            step_scale = pow(max(0.001, 1.0 + self.taper), 1.0 / steps)
+            step_twist = self.twist / steps
+            result = {"FINISHED"}
+            for _index in range(steps):
+                result = bpy.ops.mesh.extrude_region_move(
+                    TRANSFORM_OT_translate={
+                        "value": step_translate,
+                        "orient_type": "LOCAL",
+                    }
+                )
+                if abs(step_offset) > 1.0e-8:
+                    bpy.ops.transform.shrink_fatten(value=step_offset)
+                if abs(step_scale - 1.0) > 1.0e-8:
+                    bpy.ops.transform.resize(
+                        value=(step_scale, step_scale, step_scale),
+                        orient_type="NORMAL",
+                    )
+                if abs(step_twist) > 1.0e-8:
+                    bpy.ops.transform.rotate(
+                        value=step_twist,
+                        orient_axis="Z",
+                        orient_type="NORMAL",
+                    )
+            log_event(
+                "INFO", "Maya-style Extrude completed",
+                divisions=steps, taper=self.taper, twist=self.twist,
+                keep_faces_together=self.individual,
+            )
+            return result
+        except RuntimeError as exc:
+            self.report({"ERROR"}, "Extrude failed; check the component selection")
+            log_event("ERROR", "Option extrude failed", error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_bevel_options(bpy.types.Operator):
+    bl_idname = "formforge.bevel_options"
+    bl_label = "Bevel Options"
+    bl_description = "Bevel with exposed width, segments, profile and overlap controls"
+    bl_options = {"REGISTER", "UNDO"}
+
+    width: bpy.props.FloatProperty(name="Width / Offset", default=0.1, min=0.0, soft_max=10.0)
+    segments: bpy.props.IntProperty(name="Segments", default=1, min=1, max=100)
+    profile: bpy.props.FloatProperty(name="Profile", default=0.5, min=0.0, max=1.0)
+    clamp_overlap: BoolProperty(name="Clamp Overlap", default=True)
+    affect: EnumProperty(
+        name="Affect",
+        items=(("EDGES", "Edges", "Bevel selected edges"), ("VERTICES", "Vertices", "Bevel selected vertices")),
+        default="EDGES",
+    )
+    offset_type: EnumProperty(
+        name="Width Type",
+        items=(
+            ("OFFSET", "Offset", "Distance from the original edge"),
+            ("WIDTH", "Width", "Total width of the bevel"),
+            ("DEPTH", "Depth", "Perpendicular depth"),
+            ("PERCENT", "Percent", "Percentage of adjacent edge length"),
+            ("ABSOLUTE", "Absolute", "Absolute distance along adjacent edges"),
+        ),
+        default="OFFSET",
+    )
+    loop_slide: BoolProperty(name="Loop Slide", default=True)
+    harden_normals: BoolProperty(name="Harden Normals", default=False)
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        shape = layout.box()
+        shape.label(text="Bevel Shape", icon="MOD_BEVEL")
+        shape.prop(self, "affect")
+        shape.prop(self, "offset_type")
+        shape.prop(self, "width")
+        shape.prop(self, "segments")
+        shape.prop(self, "profile")
+        behavior = layout.box()
+        behavior.label(text="Geometry", icon="MESH_DATA")
+        behavior.prop(self, "clamp_overlap")
+        behavior.prop(self, "loop_slide")
+        behavior.prop(self, "harden_normals")
+
+    def invoke(self, context, _event):
+        if context.mode != "EDIT_MESH":
+            self.report({"WARNING"}, "Bevel requires selected mesh edges")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def execute(self, _context):
+        try:
+            return bpy.ops.mesh.bevel(
+                offset=self.width, segments=self.segments, profile=self.profile,
+                affect=self.affect, offset_type=self.offset_type,
+                clamp_overlap=self.clamp_overlap, loop_slide=self.loop_slide,
+                harden_normals=self.harden_normals,
+            )
+        except RuntimeError as exc:
+            self.report({"ERROR"}, "Bevel failed; select valid edges")
+            log_event("ERROR", "Option bevel failed", error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_inset_options(bpy.types.Operator):
+    bl_idname = "formforge.inset_options"
+    bl_label = "Inset Options"
+    bl_description = "Inset selected faces with thickness, Local Z depth and region controls"
+    bl_options = {"REGISTER", "UNDO"}
+
+    thickness: bpy.props.FloatProperty(name="Offset / Thickness", default=0.1, min=0.0, soft_max=10.0)
+    depth: bpy.props.FloatProperty(name="Local Translate Z", default=0.0, soft_min=-10.0, soft_max=10.0)
+    individual: BoolProperty(name="Individual Faces", default=False)
+    outset: BoolProperty(name="Outset", default=False)
+    boundary: BoolProperty(name="Boundary", default=True)
+
+    def invoke(self, context, _event):
+        if context.mode != "EDIT_MESH":
+            self.report({"WARNING"}, "Inset requires selected mesh faces")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def execute(self, _context):
+        try:
+            return bpy.ops.mesh.inset(
+                thickness=self.thickness, depth=self.depth,
+                use_individual=self.individual, use_outset=self.outset,
+                use_boundary=self.boundary, use_even_offset=True,
+            )
+        except RuntimeError as exc:
+            self.report({"ERROR"}, "Inset failed; select valid faces")
+            log_event("ERROR", "Option inset failed", error=str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_OT_bridge_options(bpy.types.Operator):
+    bl_idname = "formforge.bridge_options"
+    bl_label = "Bridge Edge Loops Options"
+    bl_description = "Bridge selected boundary loops with exposed construction options"
+    bl_options = {"REGISTER", "UNDO"}
+
+    number_cuts: bpy.props.IntProperty(name="Divisions", default=0, min=0, max=1000)
+    twist_offset: bpy.props.IntProperty(name="Twist", default=0)
+    interpolation: EnumProperty(
+        name="Bridge Type",
+        items=(("LINEAR", "Linear", "Straight bridge"), ("PATH", "Smooth Path", "Smooth curved transition")),
+        default="LINEAR",
+    )
+    smoothness: bpy.props.FloatProperty(name="Smoothness", default=1.0, min=0.0, max=10.0)
+    profile_shape_factor: bpy.props.FloatProperty(name="Profile", default=0.0, min=-1.0, max=1.0)
+
+    def invoke(self, context, _event):
+        if context.mode != "EDIT_MESH":
+            self.report({"WARNING"}, "Bridge requires two selected boundary loops")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=360)
+
+    def execute(self, _context):
+        try:
+            result = bpy.ops.mesh.bridge_edge_loops(
+                number_cuts=self.number_cuts,
+                twist_offset=self.twist_offset,
+                interpolation=self.interpolation,
+                smoothness=self.smoothness,
+                profile_shape_factor=self.profile_shape_factor,
+            )
+            log_event("INFO", "Bridge executed", divisions=self.number_cuts, twist=self.twist_offset)
+            return result
+        except RuntimeError as exc:
+            self.report({"ERROR"}, "Select two compatible open edge loops")
+            log_event("ERROR", "Bridge failed", error=str(exc))
+            return {"CANCELLED"}

@@ -1,0 +1,261 @@
+class FORGE_OT_delete_history(bpy.types.Operator):
+    bl_idname = "formforge.delete_history"
+    bl_label = "Delete Construction History"
+    bl_description = "Apply visible modifiers on selected mesh objects"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and bool(context.selected_editable_objects)
+
+    def invoke(self, context, _event):
+        prefs = context.preferences.addons.get(__name__)
+        if prefs and prefs.preferences.confirm_destructive:
+            return context.window_manager.invoke_confirm(self, _event)
+        return self.execute(context)
+
+    def execute(self, context):
+        original_active = context.view_layer.objects.active
+        applied = 0
+        skipped = []
+        for obj in list(context.selected_editable_objects):
+            if obj.type != "MESH":
+                continue
+            context.view_layer.objects.active = obj
+            for modifier in list(obj.modifiers):
+                try:
+                    bpy.ops.object.modifier_apply(modifier=modifier.name)
+                    applied += 1
+                except Exception as exc:
+                    skipped.append(f"{obj.name}/{modifier.name}: {exc}")
+        context.view_layer.objects.active = original_active
+        log_event("INFO", "Construction history deleted", applied=applied, skipped=skipped)
+        self.report({"INFO"}, f"Applied {applied} modifier(s)")
+        return {"FINISHED"}
+
+
+class FORGE_OT_smooth_preview(bpy.types.Operator):
+    bl_idname = "formforge.smooth_preview"
+    bl_label = "Smooth Mesh Preview"
+    bl_description = "Toggle a non-destructive subdivision preview (Maya key 3 equivalent)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        obj = _active_mesh(context)
+        if not obj:
+            self.report({"WARNING"}, "Select a mesh object")
+            return {"CANCELLED"}
+        modifier = obj.modifiers.get("FormForge Smooth Preview")
+        if modifier:
+            modifier.show_viewport = not modifier.show_viewport
+            enabled = modifier.show_viewport
+        else:
+            modifier = obj.modifiers.new("FormForge Smooth Preview", "SUBSURF")
+            modifier.levels = 2
+            modifier.render_levels = 2
+            enabled = True
+        for polygon in obj.data.polygons:
+            polygon.use_smooth = enabled
+        log_event("INFO", "Smooth preview toggled", object=obj.name, enabled=enabled)
+        return {"FINISHED"}
+
+
+class FORGE_OT_xray_toggle(bpy.types.Operator):
+    bl_idname = "formforge.xray_toggle"
+    bl_label = "X-Ray"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        space = context.space_data
+        if not space or space.type != "VIEW_3D":
+            return {"CANCELLED"}
+        space.shading.show_xray = not space.shading.show_xray
+        log_event("INFO", "X-Ray toggled", enabled=space.shading.show_xray)
+        return {"FINISHED"}
+
+
+class FORGE_OT_open_dev_log(bpy.types.Operator):
+    bl_idname = "formforge.open_dev_log"
+    bl_label = "Developer Log"
+    bl_description = "Open the in-app FormForge developer log"
+
+    def execute(self, context):
+        text = bpy.data.texts.get(LOG_TEXT_NAME) or bpy.data.texts.new(LOG_TEXT_NAME)
+        area = context.area
+        if not area:
+            self.report({"ERROR"}, "No active editor area")
+            return {"CANCELLED"}
+        area.type = "TEXT_EDITOR"
+        area.spaces.active.text = text
+        return {"FINISHED"}
+
+
+class FORGE_OT_restore_viewport(bpy.types.Operator):
+    bl_idname = "formforge.restore_viewport"
+    bl_label = "Return to 3D View"
+
+    def execute(self, context):
+        if context.area:
+            context.area.type = "VIEW_3D"
+        return {"FINISHED"}
+
+
+class FORGE_OT_export_diagnostics(bpy.types.Operator, ExportHelper):
+    bl_idname = "formforge.export_diagnostics"
+    bl_label = "Export Diagnostic Report"
+    filename_ext = ".txt"
+    filter_glob: StringProperty(default="*.txt", options={"HIDDEN"})
+
+    def execute(self, context):
+        text = bpy.data.texts.get(LOG_TEXT_NAME)
+        report = [
+            "FormForge Studio Diagnostic Report",
+            f"Generated: {_utc_now()}",
+            f"FormForge: {ADDON_VERSION}",
+            f"Blender: {bpy.app.version_string}",
+            f"Platform: {platform.platform()}",
+            f"Python: {platform.python_version()}",
+            f"Scene: {context.scene.name if context.scene else 'None'}",
+            f"Objects: {len(bpy.data.objects)}",
+            "",
+            "Events (oldest to newest):",
+            text.as_string() if text else "No events recorded.",
+        ]
+        try:
+            with open(self.filepath, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(report))
+            log_event("INFO", "Diagnostic report exported", path=self.filepath)
+            self.report({"INFO"}, "Diagnostic report exported")
+            return {"FINISHED"}
+        except OSError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _formforge_camera(context):
+    active = context.active_object
+    if active and active.type == "CAMERA":
+        return active
+    if context.scene.camera:
+        return context.scene.camera
+    camera_data = bpy.data.cameras.new("FormForge_Camera")
+    camera = bpy.data.objects.new("FormForge_Camera", camera_data)
+    context.collection.objects.link(camera)
+    context.scene.camera = camera
+    camera.location = (0.0, -10.0, 0.0)
+    camera.rotation_euler = (1.5707963268, 0.0, 0.0)
+    return camera
+
+
+class FORGE_OT_camera_image_plane(bpy.types.Operator, ImportHelper):
+    bl_idname = "formforge.camera_image_plane"
+    bl_label = "Import Camera Image Plane"
+    bl_description = "Load an image into the active camera like Maya View > Image Plane > Import Image"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ""
+    filter_glob: StringProperty(
+        default="*.png;*.jpg;*.jpeg;*.tif;*.tiff;*.bmp;*.exr;*.hdr;*.webp;*.tga",
+        options={"HIDDEN"},
+    )
+    opacity: bpy.props.FloatProperty(name="Opacity", default=0.5, min=0.0, max=1.0)
+    depth: EnumProperty(
+        name="Depth",
+        items=(("BACK", "Behind", "Display behind scene objects"), ("FRONT", "In Front", "Display in front of scene objects")),
+        default="BACK",
+    )
+    fit: EnumProperty(
+        name="Fit",
+        items=(("FIT", "Fit", "Fit the whole image in the camera frame"), ("CROP", "Crop", "Fill the camera frame and crop excess"), ("STRETCH", "Stretch", "Stretch to the camera frame")),
+        default="FIT",
+    )
+    scale: bpy.props.FloatProperty(name="Scale", default=1.0, min=0.001, soft_max=10.0)
+    offset_x: bpy.props.FloatProperty(name="Offset X", default=0.0, soft_min=-2.0, soft_max=2.0)
+    offset_y: bpy.props.FloatProperty(name="Offset Y", default=0.0, soft_min=-2.0, soft_max=2.0)
+
+    def execute(self, context):
+        try:
+            camera = _formforge_camera(context)
+            image = bpy.data.images.load(self.filepath, check_existing=True)
+            background = camera.data.background_images.new()
+            background.image = image
+            background.alpha = self.opacity
+            background.display_depth = self.depth
+            background.frame_method = self.fit
+            background.scale = self.scale
+            background.offset = (self.offset_x, self.offset_y)
+            camera.data.show_background_images = True
+            context.scene.camera = camera
+            log_event(
+                "INFO", "Camera image plane imported", camera=camera.name,
+                image=image.name, depth=self.depth, fit=self.fit,
+            )
+            self.report({"INFO"}, f"Image plane added to {camera.name}; press Numpad 0 for Camera View")
+            return {"FINISHED"}
+        except Exception as exc:
+            log_event("ERROR", "Camera image plane import failed", error=str(exc), path=self.filepath)
+            self.report({"ERROR"}, f"Could not load image plane: {exc}")
+            return {"CANCELLED"}
+
+
+class FORGE_OT_remove_camera_image_plane(bpy.types.Operator):
+    bl_idname = "formforge.remove_camera_image_plane"
+    bl_label = "Remove Camera Image Plane"
+    bl_description = "Remove the latest or all image planes from the active camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    remove_all: BoolProperty(name="Remove All", default=False)
+
+    def execute(self, context):
+        camera = _formforge_camera(context)
+        backgrounds = camera.data.background_images
+        if not backgrounds:
+            self.report({"INFO"}, "The camera has no image planes")
+            return {"CANCELLED"}
+        removed = len(backgrounds) if self.remove_all else 1
+        if self.remove_all:
+            while len(backgrounds):
+                backgrounds.remove(backgrounds[-1])
+        else:
+            backgrounds.remove(backgrounds[-1])
+        log_event("INFO", "Camera image plane removed", camera=camera.name, count=removed)
+        self.report({"INFO"}, f"Removed {removed} camera image plane(s)")
+        return {"FINISHED"}
+
+
+class FORGE_OT_view_active_camera(bpy.types.Operator):
+    bl_idname = "formforge.view_active_camera"
+    bl_label = "Look Through Camera"
+    bl_description = "Enter the active camera view"
+
+    def execute(self, context):
+        if not context.scene.camera:
+            context.scene.camera = _formforge_camera(context)
+        try:
+            bpy.ops.view3d.view_camera()
+            return {"FINISHED"}
+        except RuntimeError:
+            self.report({"WARNING"}, "Run this command from a 3D Viewport")
+            return {"CANCELLED"}
+
+
+class FORGE_OT_about(bpy.types.Operator):
+    bl_idname = "formforge.about"
+    bl_label = "About FormForge Studio"
+
+    def invoke(self, context, _event):
+        return context.window_manager.invoke_props_dialog(self, width=460)
+
+    def execute(self, _context):
+        return {"FINISHED"}
+
+    def draw(self, _context):
+        layout = self.layout
+        layout.label(text="FormForge Studio", icon="MESH_CUBE")
+        layout.label(text=f"Version {ADDON_VERSION}")
+        layout.separator()
+        layout.label(text="Professional 3D creation, modelling and sculpting environment.")
+        layout.label(text="Engine foundation: Blender open-source technology.")
+        layout.label(text="Distributed under the GNU General Public License.")
+
+

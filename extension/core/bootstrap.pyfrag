@@ -1,0 +1,476 @@
+"""FormForge Studio: a Maya-inspired workflow layer for Blender.
+
+This add-on deliberately uses Blender's public Python API so the same workflow
+layer can run in the stable packaged runtime and in the supplied Blender 5.3
+source tree. It does not copy Autodesk code or assets.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+import sys
+import tempfile
+import traceback
+from datetime import datetime, timezone
+
+import bpy
+import bmesh
+import gpu
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper, ImportHelper
+from bpy_extras import view3d_utils
+from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
+
+from .applications.maya.modeling import mesh_display
+from .applications.zbrush.sculpting import runtime as sculpt
+from . import maya_workflow_kit
+from . import maya_scene_io
+
+
+bl_info = {
+    "name": "FormForge Studio - Multi-DCC Workflow",
+    "author": "FormForge Studio contributors; Maya Workflow Kit by 5hyuns (ohnsk) and contributors",
+    "version": (0, 95, 0),
+    "blender": (5, 2, 0),
+    "location": "3D Viewport > FormForge",
+    "description": "Complete Maya Workflow Kit integration with isolated FormForge ZBrush tools",
+    "category": "3D View",
+}
+
+LOG_TEXT_NAME = "FormForge Developer Log"
+ADDON_VERSION = ".".join(map(str, bl_info["version"]))
+_ORIGINAL_HELP_DRAW = bpy.types.TOPBAR_MT_help.draw
+_ORIGINAL_TOPBAR_DRAW = bpy.types.TOPBAR_MT_editor_menus.draw
+_ORIGINAL_VIEW3D_MENU_DRAW = bpy.types.VIEW3D_MT_editor_menus.draw
+_ADDON_KEYMAPS = []
+
+
+def _ui_profile(context) -> str:
+    scene = getattr(context, "scene", None)
+    return getattr(scene, "formforge_ui_profile", "MAYA") if scene else "MAYA"
+
+
+def _activate_keyconfig(name: str) -> list[str]:
+    """Activate a bundled Blender key configuration without changing its contents."""
+    warnings = []
+    try:
+        preset = bpy.utils.preset_find(name, "keyconfig")
+        if preset:
+            bpy.ops.preferences.keyconfig_activate(filepath=preset)
+        else:
+            warnings.append(f"{name} keymap was not found")
+    except Exception as exc:
+        warnings.append(f"keymap: {exc}")
+    return warnings
+
+
+def _set_formforge_keymaps_enabled(enabled: bool) -> None:
+    """Enable or disable the Maya/FormForge shortcut layer."""
+    for _keymap, item in _ADDON_KEYMAPS:
+        try:
+            item.active = enabled
+        except (AttributeError, ReferenceError):
+            pass
+
+
+def _set_zbrush_keymaps_enabled(enabled: bool) -> None:
+    """Keep ZBrush-only sculpt shortcuts isolated to the ZBrush profile."""
+    for _keymap, item in getattr(sculpt, "_SCULPT_KEYMAPS", ()):
+        try:
+            item.active = enabled
+        except (AttributeError, ReferenceError):
+            pass
+
+
+def _apply_profile_keymaps(profile: str) -> None:
+    # The full Maya Workflow Kit owns the Maya keymap. The earlier FormForge
+    # D/V/pie/modal bindings must stay off or Blender receives each event twice.
+    _set_formforge_keymaps_enabled(False)
+    _set_zbrush_keymaps_enabled(profile == "ZBRUSH")
+
+
+def _set_maya_engine_enabled(enabled: bool, layout=False) -> list[str]:
+    warnings = []
+    try:
+        engine = maya_workflow_kit.switch
+        engine.set_mode(bool(enabled), layout=layout and not bpy.app.background)
+        if enabled and not (engine.is_on() and engine._registered[0]):
+            warnings.append("Maya engine could not start: " + str(engine.last_error[0] or "unknown error"))
+    except Exception as exc:
+        warnings.append(f"Maya engine: {exc}")
+    return warnings
+
+
+def _maya_menu_set(context) -> str:
+    scene = getattr(context, "scene", None)
+    return getattr(scene, "formforge_maya_menu_set", "MODELING") if scene else "MODELING"
+
+
+def _tag_interface_redraw(context) -> None:
+    window = getattr(context, "window", None)
+    screen = window.screen if window else getattr(context, "screen", None)
+    for area in screen.areas if screen else ():
+        area.tag_redraw()
+
+
+def _layout_side(scene, profile=None) -> str:
+    profile = profile or getattr(scene, "formforge_ui_profile", "MAYA")
+    property_name = (
+        "formforge_zbrush_panel_side"
+        if profile == "ZBRUSH"
+        else "formforge_maya_panel_side"
+    )
+    return getattr(scene, property_name, "RIGHT")
+
+
+def _set_view3d_panel_side(context, side: str, show=True) -> int:
+    """Place every 3D View sidebar on the requested side without rebuilding areas."""
+    changed = 0
+    screen = getattr(context, "screen", None)
+    for area in screen.areas if screen else ():
+        if area.type != "VIEW_3D":
+            continue
+        area.spaces.active.show_region_ui = show
+        ui_region = next((region for region in area.regions if region.type == "UI"), None)
+        if not ui_region or getattr(ui_region, "alignment", "RIGHT") == side:
+            area.tag_redraw()
+            continue
+        try:
+            with context.temp_override(area=area, region=ui_region):
+                bpy.ops.screen.region_flip()
+            changed += 1
+        except RuntimeError as exc:
+            log_event("WARNING", "Could not move sidebar", side=side, error=str(exc))
+        area.tag_redraw()
+    return changed
+
+
+class FORGE_OT_set_panel_side(bpy.types.Operator):
+    bl_idname = "formforge.set_panel_side"
+    bl_label = "Dock FormForge Panels"
+    bl_description = "Move the 3D View tool sidebar to the left or right"
+    bl_options = {"REGISTER"}
+
+    side: EnumProperty(
+        items=(
+            ("LEFT", "Left", "Dock the sidebar on the left"),
+            ("RIGHT", "Right", "Dock the sidebar on the right"),
+        ),
+        default="RIGHT",
+    )
+
+    def execute(self, context):
+        profile = _ui_profile(context)
+        property_name = (
+            "formforge_zbrush_panel_side"
+            if profile == "ZBRUSH"
+            else "formforge_maya_panel_side"
+        )
+        setattr(context.scene, property_name, self.side)
+        _set_view3d_panel_side(context, self.side, show=True)
+        log_event("INFO", "Panel side changed", profile=profile, side=self.side)
+        return {"FINISHED"}
+
+
+class FORGE_OT_toggle_panels(bpy.types.Operator):
+    bl_idname = "formforge.toggle_panels"
+    bl_label = "Show / Hide Docked Panels"
+    bl_description = "Show or hide the FormForge 3D View sidebar"
+
+    def execute(self, context):
+        screen = getattr(context, "screen", None)
+        areas = [area for area in screen.areas if area.type == "VIEW_3D"] if screen else []
+        show = not any(area.spaces.active.show_region_ui for area in areas)
+        for area in areas:
+            area.spaces.active.show_region_ui = show
+            area.tag_redraw()
+        return {"FINISHED"}
+
+
+class FORGE_OT_reset_layout(bpy.types.Operator):
+    bl_idname = "formforge.reset_layout"
+    bl_label = "Reset FormForge Layout"
+    bl_description = "Restore the original right-side panel layout for Maya and ZBrush"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        context.scene.formforge_maya_panel_side = "RIGHT"
+        context.scene.formforge_zbrush_panel_side = "RIGHT"
+        _set_view3d_panel_side(context, "RIGHT", show=True)
+        log_event("INFO", "FormForge layout reset", side="RIGHT")
+        self.report({"INFO"}, "FormForge layout restored to the right")
+        return {"FINISHED"}
+
+
+class FORGE_OT_switch_ui_profile(bpy.types.Operator):
+    bl_idname = "formforge.switch_ui_profile"
+    bl_label = "Switch FormForge Interface"
+    bl_description = "Change menus, shelves, panels and hotkey context for the selected DCC workflow"
+    bl_options = {"REGISTER"}
+
+    profile: EnumProperty(
+        items=(
+            ("BLENDER", "Blender", "Default Blender interface and hotkeys"),
+            ("MAYA", "Maya", "Maya-style modeling, animation and FX workflow"),
+            ("ZBRUSH", "ZBrush", "ZBrush-style sculpting and SubTool workflow"),
+            ("MARVELOUS", "Marvelous Designer", "Reserved garment workflow"),
+            ("SUBSTANCE", "Substance Painter", "Reserved texturing workflow"),
+        ),
+        default="MAYA",
+    )
+
+    def execute(self, context):
+        if self.profile in {"MARVELOUS", "SUBSTANCE"}:
+            self.report({"INFO"}, f"{self.profile.title()} interface is reserved for a later build")
+            return {"CANCELLED"}
+        previous_profile = getattr(context.scene, "formforge_ui_profile", "MAYA")
+        context.scene.formforge_ui_profile = self.profile
+        warnings = []
+        warnings.extend(_set_maya_engine_enabled(self.profile == "MAYA", layout=True))
+        if self.profile == "MAYA" and warnings:
+            context.scene.formforge_ui_profile = "BLENDER"
+            _apply_profile_keymaps("BLENDER")
+            self.report({"ERROR"}, warnings[0])
+            return {"CANCELLED"}
+        if self.profile == "BLENDER":
+            _apply_profile_keymaps("BLENDER")
+            warnings.extend(_activate_keyconfig("Blender"))
+            try:
+                bpy.ops.preferences.reset_default_theme()
+            except Exception as exc:
+                warnings.append(f"theme: {exc}")
+        elif self.profile == "MAYA":
+            _apply_profile_keymaps("MAYA")
+            try:
+                bpy.ops.formforge.apply_maya_setup()
+            except Exception as exc:
+                warnings.append(f"Maya setup: {exc}")
+        elif self.profile == "ZBRUSH":
+            _apply_profile_keymaps("ZBRUSH")
+            warnings.extend(_activate_keyconfig("Blender"))
+        if self.profile == "MAYA":
+            # ZBrush modifier state is transient presentation/input state. It
+            # must never leak into Maya's native Blender keymap context.
+            if hasattr(context.scene, "formforge_zbrush_interaction_state"):
+                context.scene.formforge_zbrush_interaction_state = "BRUSH"
+        if self.profile == "ZBRUSH":
+            obj = _active_mesh(context)
+            if obj and context.mode != "SCULPT":
+                try:
+                    if context.mode != "OBJECT":
+                        bpy.ops.object.mode_set(mode="OBJECT")
+                    bpy.ops.object.mode_set(mode="SCULPT")
+                except RuntimeError:
+                    pass
+            for area in context.screen.areas if context.screen else ():
+                if area.type != "VIEW_3D":
+                    continue
+                area.spaces.active.show_region_ui = True
+        if self.profile == "BLENDER":
+            _set_view3d_panel_side(context, "RIGHT", show=False)
+        else:
+            _set_view3d_panel_side(
+                context,
+                _layout_side(context.scene, self.profile),
+                show=True,
+            )
+        log_event(
+            "INFO",
+            "UI profile changed",
+            previous=previous_profile,
+            profile=self.profile,
+            native_tools=True,
+            warnings=warnings,
+        )
+        _tag_interface_redraw(context)
+        return {"FINISHED"}
+
+
+class FORGE_OT_set_maya_menu_set(bpy.types.Operator):
+    bl_idname = "formforge.set_maya_menu_set"
+    bl_label = "Set Maya Menu Set"
+    bl_options = {"REGISTER"}
+
+    menu_set: EnumProperty(
+        items=(
+            ("MODELING", "Modeling", "Polygon, curve, surface and UV tools"),
+            ("RIGGING", "Rigging", "Armatures, skinning, constraints and deformers"),
+            ("ANIMATION", "Animation", "Keyframe and animation editors"),
+            ("FX", "FX", "Simulation, particles and effects"),
+            ("RENDERING", "Rendering", "Materials, lighting and rendering"),
+        ),
+        default="MODELING",
+    )
+
+    def execute(self, context):
+        context.scene.formforge_maya_menu_set = self.menu_set
+        log_event("INFO", "Maya menu set changed", menu_set=self.menu_set)
+        _tag_interface_redraw(context)
+        return {"FINISHED"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _log_path() -> str:
+    try:
+        base = bpy.utils.user_resource("CONFIG", path="formforge", create=False)
+        os.makedirs(base, exist_ok=True)
+    except OSError:
+        base = os.path.join(tempfile.gettempdir(), "formforge")
+        os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "formforge-dev.log")
+
+
+def log_event(level: str, message: str, **details) -> None:
+    """Write one JSON line to both the internal text block and disk log."""
+    entry = {
+        "time": _utc_now(),
+        "level": level.upper(),
+        "message": message,
+        "details": details,
+    }
+    line = json.dumps(entry, ensure_ascii=False, default=str)
+    try:
+        text = bpy.data.texts.get(LOG_TEXT_NAME) or bpy.data.texts.new(LOG_TEXT_NAME)
+        text.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        with open(_log_path(), "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _active_mesh(context):
+    obj = context.active_object
+    return obj if obj and obj.type == "MESH" else None
+
+
+class FORGE_Preferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    maya_navigation: BoolProperty(
+        name="Maya Navigation",
+        description="Use Blender's Industry Compatible keymap where available",
+        default=True,
+    )
+    auto_dev_log: BoolProperty(
+        name="Developer Logging",
+        description="Record FormForge actions and exceptions",
+        default=True,
+    )
+    confirm_destructive: BoolProperty(
+        name="Confirm destructive operations",
+        default=True,
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "maya_navigation")
+        layout.prop(self, "auto_dev_log")
+        layout.prop(self, "confirm_destructive")
+        layout.operator("formforge.apply_maya_setup", icon="PREFERENCES")
+        layout.operator("formforge.open_dev_log", icon="TEXT")
+
+
+class FORGE_OT_apply_maya_setup(bpy.types.Operator):
+    bl_idname = "formforge.apply_maya_setup"
+    bl_label = "Apply Maya-style Setup"
+    bl_description = "Apply the dark studio theme, Maya navigation and viewport defaults"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        warnings = []
+        try:
+            theme = context.preferences.themes[0]
+            view = theme.view_3d.space
+            # Neutral Maya-style graphite palette with a mid-grey viewport,
+            # dark chrome and cyan active-tool accents.
+            view.back = (0.32, 0.32, 0.32)
+            view.text = (0.82, 0.82, 0.82)
+            view.header = (0.145, 0.145, 0.145, 1.0)
+            view.button = (0.21, 0.21, 0.21, 1.0)
+            view.button_title = (0.84, 0.84, 0.84, 1.0)
+            for color_name, color in (
+                ("grid", (0.20, 0.20, 0.20)),
+                ("wire", (0.08, 0.08, 0.08)),
+                ("wire_edit", (0.06, 0.06, 0.06)),
+                ("vertex", (0.12, 0.12, 0.12)),
+                ("vertex_select", (0.10, 0.92, 0.72)),
+                ("edge_select", (0.08, 0.90, 0.72)),
+                ("face_select", (0.03, 0.55, 0.72, 0.34)),
+                ("active", (1.0, 0.48, 0.08)),
+                ("object_selected", (0.10, 0.72, 0.92)),
+            ):
+                if hasattr(view, color_name):
+                    setattr(view, color_name, color)
+            theme.user_interface.wcol_tool.inner = (0.16, 0.16, 0.16, 1.0)
+            theme.user_interface.wcol_tool.inner_sel = (0.17, 0.48, 0.62, 1.0)
+            # Maya's chrome is a compact graphite hierarchy: medium menus,
+            # darker headers, cyan active states and warm modeling accents.
+            ui = theme.user_interface
+            for widget_name in (
+                "wcol_regular", "wcol_menu", "wcol_pulldown", "wcol_menu_back",
+                "wcol_box", "wcol_list_item", "wcol_tab",
+            ):
+                widget = getattr(ui, widget_name, None)
+                if not widget:
+                    continue
+                if hasattr(widget, "inner"):
+                    widget.inner = (0.285, 0.285, 0.285, 1.0)
+                if hasattr(widget, "inner_sel"):
+                    widget.inner_sel = (0.12, 0.48, 0.64, 1.0)
+                if hasattr(widget, "text"):
+                    widget.text = (0.88, 0.88, 0.88)
+                if hasattr(widget, "text_sel"):
+                    widget.text_sel = (1.0, 1.0, 1.0)
+                if hasattr(widget, "outline"):
+                    widget.outline = (0.11, 0.11, 0.11)
+            ui.wcol_tool.text = (0.88, 0.88, 0.88)
+            ui.wcol_tool.text_sel = (1.0, 1.0, 1.0)
+            for editor_name in ("outliner", "properties", "dopesheet_editor", "topbar"):
+                editor = getattr(theme, editor_name, None)
+                if editor and hasattr(editor, "space"):
+                    editor.space.back = (0.115, 0.115, 0.115)
+                    editor.space.header = (0.145, 0.145, 0.145, 1.0)
+            context.preferences.view.show_splash = False
+            context.preferences.view.show_statusbar_stats = True
+        except Exception as exc:
+            warnings.append(f"theme: {exc}")
+
+        try:
+            preset = bpy.utils.preset_find("Industry_Compatible", "keyconfig")
+            if preset:
+                bpy.ops.preferences.keyconfig_activate(filepath=preset)
+            else:
+                warnings.append("Industry Compatible keymap was not found")
+        except Exception as exc:
+            warnings.append(f"keymap: {exc}")
+
+        for area in context.screen.areas if context.screen else []:
+            if area.type != "VIEW_3D":
+                continue
+            try:
+                space = area.spaces.active
+                space.overlay.show_stats = True
+                space.overlay.show_text = True
+                space.shading.type = "SOLID"
+                space.shading.light = "STUDIO"
+                space.shading.color_type = "MATERIAL"
+            except Exception as exc:
+                warnings.append(f"viewport: {exc}")
+
+        log_event("INFO", "Maya-style setup applied", warnings=warnings)
+        if warnings:
+            self.report({"WARNING"}, "Setup applied with notes; see Developer Log")
+        else:
+            self.report({"INFO"}, "Maya-style setup applied")
+        return {"FINISHED"}

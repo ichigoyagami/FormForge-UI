@@ -1,0 +1,2 @@
+"""Maya FX workflow drawer."""
+
