@@ -1,10 +1,10 @@
 schema_version = "1.0.0"
 id = "formforge_maya_ui"
 name = "FormForge Studio - Multi-DCC Workflow"
-tagline = "Maya workflow, FormForge modelling and ZBrush-inspired tools"
+tagline = "Modeling, sculpting and garment workflows for Blender"
 type = "add-on"
 tags = ["3D View", "Modeling", "User Interface"]
-version = "0.95.1"
+version = "0.96.0"
 blender_version_min = "5.2.0"
 blender_version_max = "5.4.0"
 maintainer = "FormForge Studio contributors; Maya Workflow Kit by 5hyuns (ohnsk) and contributors"

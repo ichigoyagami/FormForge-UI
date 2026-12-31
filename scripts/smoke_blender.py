@@ -31,7 +31,7 @@ else:
     assert len(mod._PROFILE_KEYMAPS)==1
     assert mod.maya_workflow_kit.ui.own_draw.own_index("VIEW3D_HT_header") is not None
     print("SELECTOR AND NATIVE HEADER OK", flush=True)
-    for profile in ("MAYA","BLENDER","ZBRUSH","MAYA","BLENDER"):
+    for profile in ("MAYA","BLENDER","ZBRUSH","MARVELOUS","MAYA","BLENDER","MARVELOUS","ZBRUSH","BLENDER"):
         bpy.context.scene.formforge_ui_profile=profile
         mod._apply_profile_keymaps(profile)
         assert not mod._set_maya_engine_enabled(profile=="MAYA",layout=False)
@@ -39,7 +39,13 @@ else:
         assert mod.draw_profile_selector in bpy.types.VIEW3D_HT_header._dyn_ui_initialize()
         assert bpy.types.FORGE_PT_profiles.is_registered
         assert all(item.active==(profile=="ZBRUSH") for _,item in mod.sculpt._SCULPT_KEYMAPS)
+        assert mod.FORGE_PT_cloth_workflow.poll(bpy.context) == (profile == "MARVELOUS")
+        assert mod.FORGE_PT_sculptforge_bridge.poll(bpy.context) == (profile == "ZBRUSH")
         print("PROFILE",profile,"ENGINE",mod._maya_engine_ready(),"SELECTOR",True,flush=True)
+    assert mod._registered_operator("ac9_cloth_sim.work_screen") is None
+    assert mod._registered_operator("sculptforge.send") is None
+    assert bpy.ops.formforge.switch_ui_profile(profile="MARVELOUS") == {"FINISHED"}
+    assert mod._profile_request[0] == "MARVELOUS"
     assert bpy.ops.formforge.switch_ui_profile(profile="MAYA") == {"FINISHED"}
     assert bpy.app.timers.is_registered(mod._sync_profile_engine)
     assert mod._profile_request[0]=="MAYA"

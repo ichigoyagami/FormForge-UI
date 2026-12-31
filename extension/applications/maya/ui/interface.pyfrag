@@ -555,11 +555,11 @@ class FORGE_MT_ui_profile(bpy.types.Menu):
             ("BLENDER", "Blender", "BLENDER"),
             ("MAYA", "Maya", "MESH_CUBE"),
             ("ZBRUSH", "ZBrush", "SCULPTMODE_HLT"),
-            ("MARVELOUS", "Marvelous Designer (Coming Soon)", "MOD_CLOTH"),
+            ("MARVELOUS", "Marvelous Designer", "MOD_CLOTH"),
             ("SUBSTANCE", "Substance Painter (Coming Soon)", "BRUSH_DATA"),
         ):
             row = layout.row()
-            row.enabled = profile in {"BLENDER", "MAYA", "ZBRUSH"}
+            row.enabled = profile != "SUBSTANCE"
             op = row.operator(
                 "formforge.switch_ui_profile",
                 text=label,
@@ -569,6 +569,9 @@ class FORGE_MT_ui_profile(bpy.types.Menu):
         layout.separator()
         layout.label(text=_profile_status, icon="ERROR" if _profile_error else "INFO")
         if _profile_error:
+            import textwrap
+            for line in textwrap.wrap(_profile_error, width=36):
+                layout.label(text=line)
             layout.operator("formforge.open_dev_log", text="View Developer Log", icon="TEXT")
         layout.label(text="Ctrl+Alt+Shift+F")
 
@@ -772,7 +775,7 @@ def _draw_maya_context_set(layout, context):
 
 def draw_profile_selector(self, context):
     profile = _ui_profile(context)
-    self.layout.menu("FORGE_MT_ui_profile", text={"BLENDER": "Blender", "MAYA": "Maya", "ZBRUSH": "ZBrush"}.get(profile, "FormForge"), icon="DOWNARROW_HLT")
+    self.layout.menu("FORGE_MT_ui_profile", text={"BLENDER": "Blender", "MAYA": "Maya", "ZBRUSH": "ZBrush", "MARVELOUS": "Marvelous Designer"}.get(profile, "FormForge"), icon="DOWNARROW_HLT")
 
 
 def draw_zbrush_menus(self, context):
@@ -786,7 +789,7 @@ def draw_zbrush_menus(self, context):
 
 def draw_shelf(self, context):
     # Never show the legacy Maya shelf on top of the embedded kit.
-    if _ui_profile(context) == "BLENDER" or (_ui_profile(context) == "MAYA" and _maya_engine_ready()):
+    if _ui_profile(context) not in {"MAYA", "ZBRUSH"} or (_ui_profile(context) == "MAYA" and _maya_engine_ready()):
         return
     layout = self.layout
     row = layout.row(align=True)
@@ -990,10 +993,11 @@ class FORGE_PT_profiles(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        row = layout.row(align=True)
-        for profile, label in (("BLENDER", "Blender"), ("MAYA", "Maya"), ("ZBRUSH", "ZBrush")):
-            op = row.operator("formforge.switch_ui_profile", text=label, depress=_ui_profile(context) == profile)
-            op.profile = profile
+        for group in ((("BLENDER", "Blender"), ("MAYA", "Maya")), (("ZBRUSH", "ZBrush"), ("MARVELOUS", "Marvelous Designer"))):
+            row = layout.row(align=True)
+            for profile, label in group:
+                op = row.operator("formforge.switch_ui_profile", text=label, depress=_ui_profile(context) == profile)
+                op.profile = profile
         layout.label(text=_profile_status, icon="ERROR" if _profile_error else "INFO")
         if _ui_profile(context) == "MAYA":
             window = getattr(context, "window", None)
@@ -1001,6 +1005,9 @@ class FORGE_PT_profiles(bpy.types.Panel):
             layout.label(text="Kit workspace loaded" if ready else "Kit workspace not loaded", icon="CHECKMARK" if ready else "ERROR")
             layout.operator("formforge.switch_ui_profile", text="Open Maya Kit Workspace", icon="FILE_REFRESH").profile = "MAYA"
         if _profile_error:
+            import textwrap
+            for line in textwrap.wrap(_profile_error, width=36):
+                layout.label(text=line)
             layout.operator("formforge.open_dev_log", text="View Developer Log", icon="TEXT")
 
 

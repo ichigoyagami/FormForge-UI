@@ -35,10 +35,10 @@ from . import maya_scene_io
 bl_info = {
     "name": "FormForge Studio - Multi-DCC Workflow",
     "author": "FormForge Studio contributors; Maya Workflow Kit by 5hyuns (ohnsk) and contributors",
-    "version": (0, 95, 1),
+    "version": (0, 96, 0),
     "blender": (5, 2, 0),
     "location": "3D Viewport > FormForge",
-    "description": "Complete Maya Workflow Kit integration with isolated FormForge ZBrush tools",
+    "description": "Maya Workflow Kit, sculpting exchange and AC9 garment workflow",
     "category": "3D View",
 }
 
@@ -216,14 +216,14 @@ class FORGE_OT_switch_ui_profile(bpy.types.Operator):
             ("BLENDER", "Blender", "Default Blender interface and hotkeys"),
             ("MAYA", "Maya", "Maya-style modeling, animation and FX workflow"),
             ("ZBRUSH", "ZBrush", "ZBrush-style sculpting and SubTool workflow"),
-            ("MARVELOUS", "Marvelous Designer", "Reserved garment workflow"),
+            ("MARVELOUS", "Marvelous Designer", "AC9 Cloth Sim garment patterns, sewing and draping"),
             ("SUBSTANCE", "Substance Painter", "Reserved texturing workflow"),
         ),
         default="MAYA",
     )
 
     def execute(self, context):
-        if self.profile in {"MARVELOUS", "SUBSTANCE"}:
+        if self.profile == "SUBSTANCE":
             self.report({"INFO"}, f"{self.profile.title()} interface is reserved for a later build")
             return {"CANCELLED"}
         _queue_profile(self.profile, context, explicit=True)
@@ -233,7 +233,7 @@ class FORGE_OT_switch_ui_profile(bpy.types.Operator):
 class FORGE_OT_choose_ui_profile(bpy.types.Operator):
     bl_idname = "formforge.choose_ui_profile"
     bl_label = "Choose FormForge Interface"
-    bl_description = "Open the Blender, Maya and ZBrush profile chooser (Ctrl+Alt+Shift+F)"
+    bl_description = "Open the Blender, Maya, ZBrush and Marvelous Designer profile chooser (Ctrl+Alt+Shift+F)"
 
     def execute(self, context):
         bpy.ops.wm.call_menu(name="FORGE_MT_ui_profile")

@@ -604,7 +604,7 @@ def draw_topbar_switch(self, context):
     if hasattr(bpy.types, "FORGE_MT_ui_profile"):
         scene = getattr(context, "scene", None)
         profile = getattr(scene, "formforge_ui_profile", "MAYA")
-        self.layout.menu("FORGE_MT_ui_profile", text={"MAYA": "Maya", "BLENDER": "Blender", "ZBRUSH": "ZBrush"}.get(profile, "FormForge"))
+        self.layout.menu("FORGE_MT_ui_profile", text={"MAYA": "Maya", "BLENDER": "Blender", "ZBRUSH": "ZBrush", "MARVELOUS": "Marvelous Designer"}.get(profile, "FormForge"))
 
 
 def draw_edit_menu(self, context):

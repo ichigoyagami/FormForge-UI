@@ -86,7 +86,12 @@ def _profile_window(pointer):
 
 def _needs_layout(window, profile):
     maya_workspace = maya_workflow_kit.switch.is_maya_workspace(window.workspace)
-    return maya_workspace != (profile == "MAYA")
+    cloth_workspace = _is_cloth_workspace(window.workspace)
+    if profile == "MAYA":
+        return not maya_workspace
+    if profile == "MARVELOUS":
+        return maya_workspace or not cloth_workspace
+    return maya_workspace or cloth_workspace
 
 
 def _finish_profile(window, profile, warnings=()):
@@ -98,6 +103,7 @@ def _finish_profile(window, profile, warnings=()):
         "MAYA": "Maya Workflow Kit 0.35.1 active",
         "BLENDER": "Blender profile active",
         "ZBRUSH": "ZBrush profile active",
+        "MARVELOUS": "AC9 garment workspace active",
     }[profile]
     log_event("WARNING" if warnings else "INFO", "Interface profile", profile=profile,
               workspace=window.workspace.name if window and window.workspace else "", warnings=list(warnings))
@@ -140,21 +146,43 @@ def _sync_profile_engine():
                                 bpy.ops.screen.back_to_previous()
                                 return 0.25
                     return _finish_profile(window, profile, ["Exit maximized view and choose the interface again"])
+                # Restore the prior native workspace before activating any
+                # other profile. Never delete the garment workspace.
+                if profile != "MARVELOUS" and _is_cloth_workspace(window.workspace):
+                    _profile_attempts += 1
+                    if _profile_attempts > 12 or not _leave_cloth_workspace(window):
+                        return _finish_profile(window, profile, ["Choose a native Blender workspace, then retry"])
+                    return 0.25
                 context.scene.formforge_ui_profile = profile
                 _apply_profile_keymaps(profile)
                 # Do not call legacy Maya setup (it used to overwrite the kit
                 # keymap and mutate the user's theme/workspaces).
+                maya_was_on = _maya_engine_ready()
                 warnings = _set_maya_engine_enabled(profile == "MAYA", layout=True)
                 if warnings:
                     return _finish_profile(window, profile, warnings)
                 # An older saved file can contain a Maya workspace even when
                 # the engine was already off, in which case set_mode is a no-op.
-                if profile != "MAYA" and _needs_layout(window, profile):
+                if profile != "MAYA" and not maya_was_on and engine.is_maya_workspace(window.workspace):
                     engine.leave_layout(window)
-                if explicit and profile in {"BLENDER", "ZBRUSH"}:
+                if explicit and profile in {"BLENDER", "ZBRUSH", "MARVELOUS"}:
                     warnings = _activate_keyconfig("Blender")
                     if warnings:
                         log_event("WARNING", "Blender keymap selection", warnings=warnings)
+                _profile_stage = "cloth_open" if profile == "MARVELOUS" else "verify"
+                _profile_attempts = 0
+                return 0.3
+            if _profile_stage == "cloth_open":
+                # Wait for Maya's deferred layout teardown before invoking AC9.
+                if engine.is_maya_workspace(window.workspace):
+                    _profile_attempts += 1
+                    if _profile_attempts < 12:
+                        return 0.25
+                    return _finish_profile(window, profile, ["Maya workspace did not close; retry"])
+                issue = _open_cloth_workspace(context, allow_create=explicit)
+                if issue:
+                    _set_view3d_panel_side(context, "RIGHT", show=True)
+                    return _finish_profile(window, profile, [issue])
                 _profile_stage = "verify"
                 _profile_attempts = 0
                 return 0.3
@@ -282,6 +310,8 @@ CLASSES = (
     FORGE_MT_fx,
     FORGE_MT_rendering,
     FORGE_PT_profiles,
+    FORGE_PT_cloth_workflow,
+    FORGE_PT_sculptforge_bridge,
     FORGE_PT_channel_box,
     FORGE_PT_modeling,
     FORGE_PT_camera_image_planes,
@@ -291,7 +321,7 @@ CLASSES = (
 
 def register():
     if not (5, 2, 0) <= bpy.app.version < (5, 4, 0):
-        raise RuntimeError("FormForge UI 0.95.1 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
+        raise RuntimeError("FormForge UI 0.96.0 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
     # Register the embedded Maya engine first. Its AddonPreferences class is
     # the single preferences owner for the combined FormForge extension.
     maya_workflow_kit.register()
@@ -306,6 +336,7 @@ def register():
             ("BLENDER", "Blender", "Default Blender interface and hotkeys"),
             ("MAYA", "Maya", "Maya-style workflow"),
             ("ZBRUSH", "ZBrush", "ZBrush-style workflow"),
+            ("MARVELOUS", "Marvelous Designer", "AC9 Cloth Sim garment workflow"),
         ),
         default="MAYA",
     )

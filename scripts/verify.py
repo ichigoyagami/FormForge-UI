@@ -11,7 +11,7 @@ def verify(archive, upstream=None, baseline=None):
         names=set(z.namelist())
         manifest=tomllib.loads(z.read("blender_manifest.toml").decode())
         assert manifest["id"]=="formforge_maya_ui"
-        assert manifest["version"]=="0.95.1"
+        assert manifest["version"]=="0.96.0"
         assert manifest["blender_version_min"]=="5.2.0"
         assert manifest["blender_version_max"]=="5.4.0"
         assert tomllib.loads(z.read("maya_workflow_kit/blender_manifest.toml").decode())["version"]=="0.35.1"
@@ -33,6 +33,11 @@ def verify(archive, upstream=None, baseline=None):
         assert "VIEW3D_MT_editor_menus.draw =" not in lifecycle
         assert '_set_maya_engine_enabled(profile == "MAYA", layout=True)' in lifecycle
         assert "_queue_profile()" in lifecycle
+        assert '("MARVELOUS", "Marvelous Designer", "AC9 Cloth Sim garment workflow")' in lifecycle
+        companions=z.read("core/companions.pyfrag").decode()
+        for identifier in ("ac9_cloth_sim.work_screen", "sculptforge.send", "sculptforge.receive"):
+            assert identifier in companions
+        assert "FORGE_PT_cloth_workflow" in lifecycle and "FORGE_PT_sculptforge_bridge" in lifecycle
         if upstream:
             with zipfile.ZipFile(upstream) as official:
                 upstream_names={n for n in official.namelist() if not n.endswith('/')}

@@ -1,8 +1,8 @@
-# FormForge UI v0.95.1 (preview)
+# FormForge UI v0.96.0 (preview)
 
-FormForge UI is a Blender extension maintained by Rifat / FormForge Studio contributors. It integrates the upstream Maya workflow, native Blender, and a dedicated sculpting profile with selected ZBrush-style features, alongside FormForge modelling and retopology and Maya Scene IO. This is the recovered FormForge 0.94.1 code updated to incorporate the open-source Maya Workflow Kit v0.35.1 by 5hyuns (ohnsk) and contributors.
+FormForge UI is a Blender extension maintained by Rifat / FormForge Studio contributors. It integrates the upstream Maya workflow, native Blender, a dedicated sculpting profile with selected ZBrush-style features and SculptForge exchange, and an AC9 garment profile, alongside FormForge modelling and retopology and Maya Scene IO. This is the recovered FormForge 0.94.1 code updated to incorporate the open-source Maya Workflow Kit v0.35.1 by 5hyuns (ohnsk) and contributors.
 
-This is an independent Blender extension, not Autodesk Maya or Maxon ZBrush and not affiliated with either company.
+This is an independent Blender extension, not Autodesk Maya, Maxon ZBrush or CLO Virtual Fashion's Marvelous Designer, and not affiliated with those companies. The profile names identify familiar workflows; they do not embed the proprietary applications.
 
 ## Workflows and features
 
@@ -40,20 +40,43 @@ The exchange is designed to retain the existing subdivision stack. It is an **OB
 
 **Verification:** On Blender 5.3.0 in a headless test, a cube was divided twice, and export/reimport after editing the OBJ vertex positions succeeded at levels 0, 1 and 2. The two-level Multires stack remained present. This is a limited smoke test, not a test of complex sculpt detail, an external ZBrush round trip, or interactive sculpting.
 
+### SculptForge companion (ZBrush profile)
+
+The supplied SculptForge source snapshot (v0.16.27, commit `3e1e164676f034a0f8ffb294e79bab1eeb41542a`) includes Blender Bridge 1.3.1. FormForge now detects this separate Blender extension and exposes its actual Send and Receive operators under N > FormForge > SculptForge Exchange. Configure the desktop executable if it is not found automatically. The bridge can exchange meshes, UVs, paint, masks, shape keys and supported Multires data; topology changes have the limitations described in the bridge's own documentation. FormForge's existing sculpt tools and OBJ-based level exchange remain unchanged. Leave the bridge's optional classic keys off to avoid conflicting with FormForge sculpt shortcuts.
+
+SculptForge is a separate native desktop application, not an in-process Blender sculpt engine. Install a compatible desktop build from the [SculptForge fork](https://github.com/ichigoyagami/SculptForge/releases) or [upstream releases](https://github.com/islandmed/SculptForge/releases). The bridge can start it when explicitly sending a mesh.
+
+### Marvelous Designer — garment workflow powered by AC9 Cloth Sim
+
+The fourth profile now invokes the real [AC9 Cloth Sim](https://github.com/openfashion-labs/ac9_cloth_sim) Work Screen, with a 3D garment viewport, 2D pattern drafting, sewing, draping, avatars and DXF import/export. It keeps AC9's own controls and does not reproduce the Marvelous Designer interface. FormForge leaves Maya mode, opens or reuses AC9's workspace, and returns to your prior native workspace when you switch away. Its FormForge panel provides AC9 shortcuts and installation status.
+
+The provided AC9 archive is source for exactly the tagged v0.8.0 (commit `5e0281df9363a9f6f03ecd22a203b83af08ea71e`). The source alone does not contain its required GPU runtime wheels. Install the [official Windows NVIDIA full package](https://github.com/openfashion-labs/ac9_cloth_sim/releases/download/v0.8.0/ac9_cloth_sim-0.8.0-full.zip) separately. See [AC9 releases](https://github.com/openfashion-labs/ac9_cloth_sim/releases/tag/v0.8.0) for other GPU/platform variants and requirements. AC9's first Work Screen invocation can organize scene-root objects into a collection for the split views. Save a copy of your scene first, and stop any active draping simulation before switching profiles. The FormForge selector does not install drivers, start a simulation, or launch SculptForge automatically.
+
 ## Install
 
 Use Blender **5.2 LTS or 5.3** (the latest upstream engine's supported versions).
 
 1. Back up your Blender preferences and existing FormForge installation. If upgrading, export any existing kit settings/shelves first.
 2. In Blender, open Edit > Preferences > Get Extensions, then use the top-right menu > Install from Disk.
-3. Select `FormForge-UI-v0.95.1.zip`. The same extension ID is retained for updating.
+3. Select `FormForge-UI-v0.96.0.zip`. The same extension ID is retained for updating.
 4. Enable FormForge Studio - Multi-DCC Workflow in Preferences > Add-ons.
 5. Restart Blender after updating the old build. Use the profile selector at the left of the 3D View header; it also remains accessible using N > FormForge > Interface Profiles, Ctrl+Alt+Shift+F, or F3 > Choose FormForge Interface.
 6. Choose Maya to load the kit workspace. If it does not open, use Open Maya Kit Workspace in Interface Profiles and check the Developer Log. Switching workspaces from a maximized viewport restores the normal screen first.
 
+7. For the garment profile, install the official AC9 Cloth Sim v0.8.0 package from disk and enable it. Select Marvelous Designer in the FormForge dropdown. If the package is missing, the profile displays setup instructions.
+8. For SculptForge exchange, install the separate `sculptforge_bridge-1.3.1.zip` extension and enable it; install the SculptForge desktop application separately. Select ZBrush and open N > FormForge > SculptForge Exchange.
+
 Do not enable the separate standalone Maya Workflow Kit simultaneously: both use the same `allset.*` operator namespace.
 
-## What changed in 0.95.1
+## What changed in 0.96.0
+
+- Enabled the Marvelous Designer profile across the viewport, top bar, F3 and sidebar selectors.
+- Added AC9 workspace activation with independent dependency detection, reuse and a return path to native Blender workspaces.
+- Added a SculptForge Bridge panel in ZBrush without replacing any of the existing sculpt tools.
+- Kept Maya Workflow Kit v0.35.1 and all custom modelling operators intact. Substance Painter remains reserved.
+- Kept AC9 and SculptForge Bridge as separate extensions so their own registration, preferences and dependencies work as designed.
+
+## Previous 0.95.1 changes
 
 - Profile selector is independent of the embedded engine, even in a maximized viewport. A fully hidden header can be bypassed with Ctrl+Alt+Shift+F.
 - Deferred activation opens the actual upstream Maya workspace, checks the active workspace and reports failures without silently switching profile.
@@ -74,7 +97,7 @@ For upstream changes see [the v0.35.1 release](https://github.com/5hyuns/maya-wo
 
 ## Verification status
 
-Preview build. Blender 5.3.0 Linux background runtime passed extension-core registration, multiple Maya-engine enable/disable cycles, persistence of the viewport selector and profile panel, and clean disable. The actual bundled General Maya workspace was appended and marked successfully in a separate background test. Blender 5.3 requires the graphical event loop to activate the appended workspace; interactive UI switching, full-screen behavior and retopology have not been tested in a GUI here. Test a copied scene before production use. ZIP, compilation, manifest and preserved-source checks also pass.
+Preview build. In Blender 5.3.0 Linux background mode, all four profile IDs, engine/keymap isolation, the real AC9 and SculptForge Bridge operator registrations, AC9's actual workspace append and reuse, co-registration through repeated Maya engine changes, and clean disable passed. GPU draping, GUI workspace activation and an actual desktop SculptForge round trip have not been tested. Earlier Blender 5.3.0 tests passed extension-core registration, multiple Maya-engine enable/disable cycles, persistence of the viewport selector and profile panel, and clean disable. The actual bundled General Maya workspace was appended and marked successfully in a separate background test. Blender 5.3 requires the graphical event loop to activate the appended workspace; interactive UI switching, full-screen behavior and retopology have not been tested in a GUI here. Test a copied scene before production use. ZIP, compilation, manifest and preserved-source checks also pass.
 
 Native Maya ASCII import/export uses the existing scene I/O implementation; Maya Binary conversion requires local Maya/mayapy. Neither conversion nor interactive sculpting has been newly runtime-tested.
 
@@ -82,6 +105,8 @@ Native Maya ASCII import/export uses the existing scene I/O implementation; Maya
 
 - FormForge Studio / Rifat and contributors: FormForge interface layer and custom tools.
 - [Maya Workflow Kit for Blender](https://github.com/5hyuns/maya-workflow-kit-for-blender): 5hyuns (ohnsk) and contributors, GNU GPL v3 or later. Upstream asset licensing is included under `maya_workflow_kit/ASSETS_LICENSE.txt`; the kit's CC0 assets and GPL Blender UI icon credits remain intact.
+- [AC9 Cloth Sim](https://github.com/openfashion-labs/ac9_cloth_sim): OpenFashion (AC9) and contributors, GPL-3.0-or-later; Newton and NVIDIA Warp runtime notices are in AC9's original distribution.
+- [SculptForge](https://github.com/islandmed/SculptForge): islandmed and contributors, GPL-3.0-or-later. The supplied fork's Blender Bridge 1.3.1 is tracked unchanged apart from shortening the manifest file-permission description for Blender 5.3 validation. The native desktop application remains independently installed.
 - Maya Scene IO: embedded GPL-3.0-or-later source and original notice are included.
 
 Complete corresponding source is in the installable ZIP. The Git repository also includes the original extension layer and explicit overlay files for the pinned upstream engine, to support reproducible updates.
@@ -97,3 +122,5 @@ python scripts/build.py --upstream maya-workflow-kit-0.35.1.zip
 The builder checks the archive SHA-256 before applying the tracked overlay and copying the FormForge source. It produces the installable extension without network access. All custom code is tracked under `extension/` and all modified upstream files under `overlay/`. The upstream originals are in the pinned, unmodified published release.
 
 To run the Blender 5.3 headless test, extract the finished ZIP to a folder named `formforge_ui`, then run `blender -b --factory-startup --python-exit-code 1 --python scripts/smoke_blender.py -- /path/to/formforge_ui`. The optional `--append-layout` flag separately tests the bundled workspace append; background mode cannot activate it in the UI.
+
+Build the separate bridge with `python scripts/build_bridge.py`. Its corresponding source and GPL license are under `companions/sculptforge_bridge/`. AC9 is the official, unmodified v0.8.0 distribution linked above.

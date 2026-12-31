@@ -1,0 +1,162 @@
+"""Profile integration with independently installed, open-source extensions."""
+
+AC9_RELEASES = "https://github.com/openfashion-labs/ac9_cloth_sim/releases"
+SCULPTFORGE_RELEASES = "https://github.com/ichigoyagami/SculptForge/releases"
+_CLOTH_PREVIOUS_KEY = "formforge_cloth_previous"
+
+
+def _registered_operator(identifier):
+    """Only return an actual registered Blender operator, not a dynamic stub."""
+    try:
+        namespace, name = identifier.split(".", 1)
+        op = getattr(getattr(bpy.ops, namespace), name)
+        op.get_rna_type()
+        return op
+    except (AttributeError, RuntimeError, ValueError, KeyError):
+        return None
+
+
+def _is_cloth_workspace(workspace):
+    if workspace is None:
+        return False
+    return bool(workspace.get("ac9_ws_version")) or workspace.name == "AC9 Cloth Sim"
+
+
+def _cloth_workspace():
+    return next((w for w in bpy.data.workspaces if _is_cloth_workspace(w)), None)
+
+
+def _native_workspace(workspace):
+    return (workspace is not None and not _is_cloth_workspace(workspace)
+            and not maya_workflow_kit.switch.is_maya_workspace(workspace))
+
+
+def _leave_cloth_workspace(window):
+    current = window.workspace
+    if not _is_cloth_workspace(current):
+        return True
+    target = bpy.data.workspaces.get(current.get(_CLOTH_PREVIOUS_KEY, ""))
+    if not _native_workspace(target):
+        target = bpy.data.workspaces.get("Layout")
+    if not _native_workspace(target):
+        target = next((w for w in bpy.data.workspaces if _native_workspace(w)), None)
+    if target is None:
+        return False
+    # AC9's pattern toolbar is a scene-scoped toggle. Leaving this
+    # workspace hides it so modeling/sculpting tools take priority.
+    settings = getattr(window.scene, "ac9_cloth_sim", None)
+    if settings is not None and settings.pattern_tools:
+        settings.pattern_tools = False
+    window.workspace = target
+    return True
+
+
+def _open_cloth_workspace(context, allow_create=True):
+    """Reuse the actual AC9 workspace; never recreate it on every switch."""
+    op = _registered_operator("ac9_cloth_sim.work_screen")
+    if op is None:
+        return "Install and enable AC9 Cloth Sim 0.8.0"
+    window = context.window
+    if _is_cloth_workspace(window.workspace):
+        return None
+    previous = window.workspace.name
+    target = _cloth_workspace()
+    if target is None:
+        if not allow_create:
+            return "Select Marvelous Designer to open the AC9 work screen"
+        if not op.poll():
+            return "Open the AC9 work screen in Blender's main window"
+        if "FINISHED" not in op():
+            return "AC9 could not open its work screen"
+        target = _cloth_workspace()
+        if target is None:
+            return "AC9 workspace was not created"
+    else:
+        # A previous modeling/sculpt interaction must not swallow AC9's tools.
+        if context.mode != "OBJECT" and bpy.ops.object.mode_set.poll():
+            bpy.ops.object.mode_set(mode="OBJECT")
+        window.workspace = target
+        settings = getattr(context.scene, "ac9_cloth_sim", None)
+        if settings is not None:
+            settings.pattern_tools = True
+    target[_CLOTH_PREVIOUS_KEY] = previous
+    return None
+
+
+def _bridge_preferences(context):
+    for addon in context.preferences.addons:
+        if addon.module.rsplit(".", 1)[-1] == "sculptforge_bridge":
+            p = addon.preferences
+            if p and hasattr(p, "sculptforge_path"):
+                return p
+    return None
+
+
+class FORGE_PT_cloth_workflow(bpy.types.Panel):
+    bl_label = "Garment Workflow — AC9 Cloth Sim"
+    bl_idname = "FORGE_PT_cloth_workflow"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_order = -9
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "MARVELOUS"
+
+    def draw(self, context):
+        layout = self.layout
+        if _registered_operator("ac9_cloth_sim.work_screen") is None:
+            layout.label(text="AC9 Cloth Sim is not enabled", icon="ERROR")
+            layout.label(text="Install the AC9 extension, then retry.")
+            layout.operator("wm.url_open", text="AC9 releases / setup", icon="URL").url = AC9_RELEASES
+        else:
+            layout.label(text="AC9 Cloth Sim is enabled", icon="CHECKMARK")
+            layout.label(text="Use the AC9 workspace for pattern and sewing tools.")
+            for identifier, label, icon in (
+                ("ac9_cloth_sim.add_avatar", "Add Avatar", "ARMATURE_DATA"),
+                ("ac9_cloth_sim.new_pattern", "New Pattern", "ADD"),
+                ("ac9_cloth_sim.import_dxf", "Import DXF", "IMPORT"),
+                ("ac9_cloth_sim.export_dxf", "Export DXF", "EXPORT"),
+            ):
+                if _registered_operator(identifier) is not None:
+                    layout.operator(identifier, text=label, icon=icon)
+        layout.operator("formforge.switch_ui_profile", text="Open AC9 Work Screen", icon="FILE_REFRESH").profile = "MARVELOUS"
+
+
+class FORGE_PT_sculptforge_bridge(bpy.types.Panel):
+    bl_label = "SculptForge Exchange"
+    bl_idname = "FORGE_PT_sculptforge_bridge"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "FormForge"
+    bl_order = -9
+
+    @classmethod
+    def poll(cls, context):
+        return _ui_profile(context) == "ZBRUSH"
+
+    def draw(self, context):
+        layout = self.layout
+        send = _registered_operator("sculptforge.send")
+        receive = _registered_operator("sculptforge.receive")
+        if send is None or receive is None:
+            layout.label(text="SculptForge Bridge is not enabled", icon="ERROR")
+            layout.label(text="Install the companion bridge ZIP.")
+            layout.operator("wm.url_open", text="SculptForge desktop releases", icon="URL").url = SCULPTFORGE_RELEASES
+            return
+        layout.label(text="SculptForge Bridge enabled", icon="CHECKMARK")
+        layout.operator("sculptforge.send", icon="EXPORT")
+        layout.operator("sculptforge.receive", icon="IMPORT")
+        p = _bridge_preferences(context)
+        if p is not None:
+            layout.prop(p, "sculptforge_path", text="Desktop executable")
+            layout.prop(p, "exchange_folder")
+            layout.prop(p, "modifiers")
+            layout.prop(p, "auto_receive")
+            layout.prop(p, "carry_uv_seams", text="Carry seams and UV maps")
+            if p.classic_keys:
+                layout.label(text="Bridge classic keys can conflict with FormForge", icon="ERROR")
+                layout.prop(p, "classic_keys", text="Bridge classic keys")
+        layout.label(text="Mesh and Multires exchange uses the desktop app.", icon="INFO")
+        layout.operator("wm.url_open", text="SculptForge desktop releases", icon="URL").url = SCULPTFORGE_RELEASES
