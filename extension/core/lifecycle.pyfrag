@@ -87,11 +87,14 @@ def _profile_window(pointer):
 def _needs_layout(window, profile):
     maya_workspace = maya_workflow_kit.switch.is_maya_workspace(window.workspace)
     cloth_workspace = _is_cloth_workspace(window.workspace)
+    sculpt_workspace = _is_sculpt_workspace(window.workspace)
+    if profile == "ZBRUSH":
+        return not sculpt_workspace
     if profile == "MAYA":
         return not maya_workspace
     if profile == "MARVELOUS":
         return maya_workspace or not cloth_workspace
-    return maya_workspace or cloth_workspace
+    return maya_workspace or cloth_workspace or sculpt_workspace
 
 
 def _finish_profile(window, profile, warnings=()):
@@ -102,7 +105,7 @@ def _finish_profile(window, profile, warnings=()):
     _profile_status = "Check interface" if warnings else {
         "MAYA": "Maya Workflow Kit 0.35.1 active",
         "BLENDER": "Blender profile active",
-        "ZBRUSH": "ZBrush profile active",
+        "ZBRUSH": "FormForge Sculpt workspace active",
         "MARVELOUS": "AC9 garment workspace active",
     }[profile]
     log_event("WARNING" if warnings else "INFO", "Interface profile", profile=profile,
@@ -153,6 +156,11 @@ def _sync_profile_engine():
                     if _profile_attempts > 12 or not _leave_cloth_workspace(window):
                         return _finish_profile(window, profile, ["Choose a native Blender workspace, then retry"])
                     return 0.25
+                if profile != "ZBRUSH" and _is_sculpt_workspace(window.workspace):
+                    _profile_attempts += 1
+                    if _profile_attempts > 12 or not _leave_sculpt_workspace(context):
+                        return _finish_profile(window, profile, ["Choose a native Blender workspace, then retry"])
+                    return 0.25
                 context.scene.formforge_ui_profile = profile
                 _apply_profile_keymaps(profile)
                 # Do not call legacy Maya setup (it used to overwrite the kit
@@ -169,9 +177,28 @@ def _sync_profile_engine():
                     warnings = _activate_keyconfig("Blender")
                     if warnings:
                         log_event("WARNING", "Blender keymap selection", warnings=warnings)
-                _profile_stage = "cloth_open" if profile == "MARVELOUS" else "verify"
+                _profile_stage = {"MARVELOUS": "cloth_open", "ZBRUSH": "sculpt_open"}.get(profile, "verify")
                 _profile_attempts = 0
                 return 0.3
+            if _profile_stage == "sculpt_open":
+                if engine.is_maya_workspace(window.workspace):
+                    _profile_attempts += 1
+                    if _profile_attempts < 12:
+                        return 0.25
+                    return _finish_profile(window, profile, ["Maya workspace did not close; retry"])
+                _open_sculpt_workspace(context)
+                _profile_stage = "verify"
+                _profile_attempts = 0
+                return 0.3
+            if _profile_stage == "sculpt_sidebar":
+                if _select_sculpt_palette(context):
+                    return _finish_profile(window, profile)
+                _profile_attempts += 1
+                if _profile_attempts < 6:
+                    return 0.2
+                # The palette is always available as a sidebar tab, even if
+                # Blender hasn't finished drawing its category on this timer.
+                return _finish_profile(window, profile)
             if _profile_stage == "cloth_open":
                 # Wait for Maya's deferred layout teardown before invoking AC9.
                 if engine.is_maya_workspace(window.workspace):
@@ -204,16 +231,23 @@ def _sync_profile_engine():
                 if hasattr(context.scene, "formforge_zbrush_interaction_state"):
                     context.scene.formforge_zbrush_interaction_state = "BRUSH"
             elif profile == "ZBRUSH":
-                if explicit:
+                # Keep user edits to camera, material, panel sizes and sidebar
+                # categories on later visits. Only initialize a new workspace.
+                new_workspace = not window.workspace.get("formforge_sculpt_configured")
+                if explicit or new_workspace:
                     obj = _active_mesh(context)
-                    if obj and context.mode != "SCULPT":
+                    if obj and context.mode not in {"SCULPT", "PAINT_VERTEX"}:
                         try:
                             if context.mode != "OBJECT":
                                 bpy.ops.object.mode_set(mode="OBJECT")
                             bpy.ops.object.mode_set(mode="SCULPT")
                         except RuntimeError as exc:
                             log_event("WARNING", "Could not enter sculpt mode", error=str(exc))
-                _set_view3d_panel_side(context, _layout_side(context.scene, profile), show=True)
+                if new_workspace:
+                    _configure_sculpt_workspace(context)
+                    _profile_stage = "sculpt_sidebar"
+                    _profile_attempts = 0
+                    return 0.2
             return _finish_profile(window, profile)
     except Exception as exc:
         traceback.print_exc()
@@ -312,6 +346,14 @@ CLASSES = (
     FORGE_PT_profiles,
     FORGE_PT_cloth_workflow,
     FORGE_PT_sculptforge_bridge,
+    FORGE_OT_sculpt_reference_image,
+    FORGE_OT_sculpt_dock_action,
+    FORGE_PT_sculpt_brush_deck,
+    FORGE_PT_sculpt_dock_subtools,
+    FORGE_PT_sculpt_dock_geometry,
+    FORGE_PT_sculpt_dock_mask,
+    FORGE_PT_sculpt_dock_display,
+    FORGE_PT_sculpt_dock_exchange,
     FORGE_PT_channel_box,
     FORGE_PT_modeling,
     FORGE_PT_camera_image_planes,
@@ -321,7 +363,7 @@ CLASSES = (
 
 def register():
     if not (5, 2, 0) <= bpy.app.version < (5, 4, 0):
-        raise RuntimeError("FormForge UI 0.96.0 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
+        raise RuntimeError("FormForge UI 0.97.0 requires Blender 5.2 or 5.3; use 0.94.1 for the older build.")
     # Register the embedded Maya engine first. Its AddonPreferences class is
     # the single preferences owner for the combined FormForge extension.
     maya_workflow_kit.register()
@@ -372,7 +414,11 @@ def register():
     bpy.types.Scene.formforge_zbrush_panel_side = EnumProperty(
         name="ZBrush Panel Side",
         items=(("LEFT", "Left", "Dock on the left"), ("RIGHT", "Right", "Dock on the right")),
-        default="RIGHT",
+        default="LEFT",
+    )
+    bpy.types.Scene.formforge_sculpt_reference = PointerProperty(
+        name="Sculpt Reference", type=bpy.types.Object,
+        poll=lambda _self, obj: obj.type == "EMPTY" and obj.empty_display_type == "IMAGE",
     )
     bpy.types.Scene.formforge_live_surface = PointerProperty(
         name="FormForge Live Surface",
@@ -656,7 +702,7 @@ def unregister():
             pass
     for property_name in (
         "formforge_ui_profile", "formforge_maya_menu_set", "formforge_maya_shelf_tab",
-        "formforge_maya_panel_side", "formforge_zbrush_panel_side",
+        "formforge_maya_panel_side", "formforge_zbrush_panel_side", "formforge_sculpt_reference",
         "formforge_quad_auto_weld", "formforge_quad_weld_tolerance",
         "formforge_quad_symmetry", "formforge_quad_symmetry_axis",
         "formforge_quad_extend_mode", "formforge_quad_soft_selection",

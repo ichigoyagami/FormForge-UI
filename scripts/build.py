@@ -40,6 +40,6 @@ def build(source, output):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--upstream",required=True,help="Official Maya Workflow Kit v0.35.1 ZIP")
-    parser.add_argument("--output",default="FormForge-UI-v0.96.0.zip")
+    parser.add_argument("--output",default="FormForge-UI-v0.97.0.zip")
     args=parser.parse_args()
     build(args.upstream,args.output)

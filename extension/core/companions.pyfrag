@@ -28,6 +28,7 @@ def _cloth_workspace():
 
 def _native_workspace(workspace):
     return (workspace is not None and not _is_cloth_workspace(workspace)
+            and not _is_sculpt_workspace(workspace)
             and not maya_workflow_kit.switch.is_maya_workspace(workspace))
 
 

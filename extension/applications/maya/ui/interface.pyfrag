@@ -568,6 +568,11 @@ class FORGE_MT_ui_profile(bpy.types.Menu):
             op.profile = profile
         layout.separator()
         layout.label(text=_profile_status, icon="ERROR" if _profile_error else "INFO")
+        if _ui_profile(context) == "ZBRUSH":
+            ready = _is_sculpt_workspace(getattr(context, "workspace", None))
+            layout.label(text="Sculpt workspace loaded" if ready else "Sculpt workspace not loaded",
+                         icon="CHECKMARK" if ready else "ERROR")
+            layout.operator("formforge.switch_ui_profile", text="Open Sculpt Workspace", icon="FILE_REFRESH").profile = "ZBRUSH"
         if _profile_error:
             import textwrap
             for line in textwrap.wrap(_profile_error, width=36):
@@ -794,6 +799,17 @@ def draw_shelf(self, context):
     layout = self.layout
     row = layout.row(align=True)
     if _ui_profile(context) == "ZBRUSH":
+        if _sculpt_studio_active(context):
+            if context.mode == "PAINT_VERTEX":
+                _dock_button(row, "SCULPT_MODE", "Sculpt", "SCULPTMODE_HLT")
+            elif context.mode == "SCULPT":
+                _dock_button(row, "PAINT", "Paint", "VPAINT_HLT")
+            else:
+                _dock_button(row, "SCULPT", "Sculpt", "SCULPTMODE_HLT")
+            row.separator()
+            _dock_button(row, "FRAME", "", "VIEWZOOM")
+            _dock_button(row, "REFERENCE", "", "IMAGE_DATA")
+            return
         for identifier, icon in (
             ("builtin_brush.Draw", "BRUSH_DATA"),
             ("builtin_brush.Clay Strips", "SCULPTMODE_HLT"),

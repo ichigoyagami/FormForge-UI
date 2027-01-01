@@ -1,0 +1,478 @@
+"""Independent FormForge Sculpt Studio workspace and native Blender controls.
+
+No proprietary UI assets, global themes, or geometry are copied on activation.
+The template contains only a Blender workspace; all tools operate on the
+user's current scene through the public Blender API.
+"""
+
+_SCULPT_WS_NAME = "FormForge Sculpt"
+_SCULPT_WS_MARK = "formforge_sculpt_workspace_version"
+_SCULPT_PREVIOUS_KEY = "formforge_sculpt_previous"
+_SCULPT_TEMPLATE = _PACKAGE_ROOT / "applications" / "zbrush" / "ui" / "sculpt_workspace.blend"
+_SCULPT_PALETTE_CATEGORY = "Sculpt Brushes"
+
+
+def _is_sculpt_workspace(workspace):
+    return bool(workspace is not None and workspace.get(_SCULPT_WS_MARK))
+
+
+def _sculpt_workspace():
+    return next((w for w in bpy.data.workspaces if _is_sculpt_workspace(w)), None)
+
+
+def _append_sculpt_workspace():
+    """Append a screen/workspace only, without importing a scene or object."""
+    with bpy.data.libraries.load(str(_SCULPT_TEMPLATE), link=False) as (source, target):
+        if _SCULPT_WS_NAME not in source.workspaces:
+            raise RuntimeError("FormForge Sculpt workspace template is invalid")
+        target.workspaces = [_SCULPT_WS_NAME]
+    workspace = target.workspaces[0]
+    if not _is_sculpt_workspace(workspace):
+        raise RuntimeError("Sculpt workspace is missing its version marker")
+    return workspace
+
+
+def _open_sculpt_workspace(context):
+    window = context.window
+    if _is_sculpt_workspace(window.workspace):
+        return window.workspace
+    previous = window.workspace.name
+    workspace = _sculpt_workspace()
+    if workspace is None:
+        workspace = _append_sculpt_workspace()
+    workspace[_SCULPT_PREVIOUS_KEY] = previous
+    window.workspace = workspace
+    return workspace
+
+
+def _leave_sculpt_workspace(context):
+    """Leave the sculpt mode and return to the previous native workspace."""
+    window = context.window
+    workspace = window.workspace
+    if not _is_sculpt_workspace(workspace):
+        return True
+    target = bpy.data.workspaces.get(workspace.get(_SCULPT_PREVIOUS_KEY, ""))
+    if not _native_workspace(target):
+        target = bpy.data.workspaces.get("Layout")
+    if not _native_workspace(target):
+        target = next((w for w in bpy.data.workspaces if _native_workspace(w)), None)
+    if target is None:
+        return False
+    # No geometry is changed by leaving Sculpt/Vertex Paint mode.
+    if context.mode in {"SCULPT", "PAINT_VERTEX"} and bpy.ops.object.mode_set.poll():
+        bpy.ops.object.mode_set(mode="OBJECT")
+    window.workspace = target
+    return True
+
+
+def _sculpt_view_area(context):
+    area = getattr(context, "area", None)
+    if area is not None and area.type == "VIEW_3D":
+        return area
+    screen = getattr(context, "screen", None)
+    return max((a for a in screen.areas if a.type == "VIEW_3D"),
+               key=lambda a: a.width * a.height, default=None) if screen else None
+
+
+def _sculpt_studio_active(context):
+    return (_ui_profile(context) == "ZBRUSH"
+            and _is_sculpt_workspace(getattr(context, "workspace", None)))
+
+
+def _configure_sculpt_workspace(context):
+    """Configure only on first activation; preserve later user customization."""
+    ws = context.window.workspace
+    if ws.get("formforge_sculpt_configured"):
+        return
+    area = _sculpt_view_area(context)
+    if area is None:
+        return
+    view = area.spaces.active
+    view.show_region_toolbar = True
+    view.show_region_tool_header = True
+    view.show_region_ui = True
+    _set_view3d_panel_side(context, _layout_side(context.scene, "ZBRUSH"), show=True)
+    ws["formforge_sculpt_configured"] = True
+    area.tag_redraw()
+
+
+def _select_sculpt_palette(context):
+    """The category exists once Blender has drawn the workspace's UI region."""
+    area = _sculpt_view_area(context)
+    if area is None:
+        return False
+    region = next((r for r in area.regions if r.type == "UI"), None)
+    if region is None:
+        return False
+    try:
+        region.active_panel_category = _SCULPT_PALETTE_CATEGORY
+        area.tag_redraw()
+        return region.active_panel_category == _SCULPT_PALETTE_CATEGORY
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+# The dock invokes existing FormForge operators in the main 3D View context,
+# even when clicked from the Properties Tool tab. No arbitrary operator strings
+# or eval; every command has a fixed allowlisted implementation.
+_DOCK_OPS = {
+    "SCULPT": ("formforge.sculpt_enter", "EXEC_DEFAULT", {}),
+    "SPHERE": ("formforge.sculpt_enter", "EXEC_DEFAULT", {"create_sphere": True}),
+    "PAINT": ("formforge.zbrush_paint_mode", "EXEC_DEFAULT", {"mode": "PAINT"}),
+    "SCULPT_MODE": ("formforge.zbrush_paint_mode", "EXEC_DEFAULT", {"mode": "SCULPT"}),
+    "MULTI_ADD": ("formforge.sculpt_multires", "EXEC_DEFAULT", {"action": "ADD"}),
+    "DIVIDE": ("formforge.sculpt_multires", "EXEC_DEFAULT", {"action": "SUBDIVIDE"}),
+    "LOWER": ("formforge.sculpt_multires", "EXEC_DEFAULT", {"action": "LEVEL_DOWN"}),
+    "HIGHER": ("formforge.sculpt_multires", "EXEC_DEFAULT", {"action": "LEVEL_UP"}),
+    "DELETE_HIGHER": ("formforge.sculpt_multires", "EXEC_DEFAULT", {"action": "DELETE_HIGHER"}),
+    "LEVEL_OUT": ("formforge.multires_roundtrip_export", "INVOKE_DEFAULT", {}),
+    "LEVEL_IN": ("formforge.multires_roundtrip_import", "INVOKE_DEFAULT", {}),
+    "DYNTOPO": ("formforge.sculpt_dyntopo", "EXEC_DEFAULT", {}),
+    "REMESH": ("formforge.sculpt_voxel_remesh", "EXEC_DEFAULT", {}),
+    "DUPLICATE": ("formforge.subtool_action", "EXEC_DEFAULT", {"action": "DUPLICATE"}),
+    "SOLO": ("formforge.subtool_action", "EXEC_DEFAULT", {"action": "SOLO"}),
+    "SHOW_ALL": ("formforge.subtool_action", "EXEC_DEFAULT", {"action": "SHOW_ALL"}),
+    "DELETE": ("formforge.subtool_action", "EXEC_DEFAULT", {"action": "DELETE"}),
+    "SELECT": ("formforge.subtool_select", "EXEC_DEFAULT", {}),
+    "HIDE": ("formforge.zbrush_visibility", "EXEC_DEFAULT", {"action": "HIDE_ACTIVE"}),
+    "REVEAL": ("formforge.zbrush_visibility", "EXEC_DEFAULT", {"action": "SHOW_ALL"}),
+    "ISOLATE": ("formforge.zbrush_visibility", "EXEC_DEFAULT", {"action": "SHOW_ACTIVE"}),
+    "BAKE_PAINT": ("formforge.zbrush_polypaint_bake", "INVOKE_DEFAULT", {}),
+    "SEND": ("sculptforge.send", "EXEC_DEFAULT", {}),
+    "RECEIVE": ("sculptforge.receive", "EXEC_DEFAULT", {}),
+    "FRAME": ("view3d.view_selected", "EXEC_DEFAULT", {}),
+    "REFERENCE": ("formforge.sculpt_reference_image", "INVOKE_DEFAULT", {}),
+}
+for _action in ("CLEAR", "INVERT", "FILL", "SMOOTH", "SHARPEN", "GROW", "SHRINK"):
+    _DOCK_OPS["MASK_" + _action] = ("formforge.sculpt_mask", "EXEC_DEFAULT", {"action": _action})
+for _action in ("MASKED", "VISIBLE", "LOOSE", "MATERIALS", "SHOW_ALL"):
+    _DOCK_OPS["FACES_" + _action] = ("formforge.sculpt_face_set", "EXEC_DEFAULT", {"action": _action})
+del _action
+
+
+class FORGE_OT_sculpt_dock_action(bpy.types.Operator):
+    bl_idname = "formforge.sculpt_dock_action"
+    bl_label = "Sculpt Workspace Action"
+    bl_options = {"INTERNAL"}
+    command: EnumProperty(items=tuple((key, key.replace("_", " ").title(), "") for key in _DOCK_OPS))
+    object_name: StringProperty(options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return _sculpt_studio_active(context) and _sculpt_view_area(context) is not None
+
+    def invoke(self, context, event):
+        messages = {
+            "DELETE": ("Delete Active Sculpt", "Delete only the active sculpt object?"),
+            "DELETE_HIGHER": ("Delete Higher Levels", "Higher subdivision detail will be discarded."),
+            "DYNTOPO": ("Toggle Dynamic Topology", "Enabling Dyntopo may discard mesh data."),
+            "REMESH": ("Voxel Remesh", "Remeshing changes topology and may discard mesh data."),
+        }
+        if self.command in messages:
+            title, message = messages[self.command]
+            return context.window_manager.invoke_confirm(self, event, title=title, message=message, confirm_text="Continue")
+        return self.execute(context)
+
+    def execute(self, context):
+        identifier, invocation, properties = _DOCK_OPS[self.command]
+        op = _registered_operator(identifier)
+        if op is None:
+            self.report({"WARNING"}, "The required extension or tool is not enabled")
+            return {"CANCELLED"}
+        area = _sculpt_view_area(context)
+        region = next((r for r in area.regions if r.type == "WINDOW"), None) if area else None
+        if region is None:
+            return {"CANCELLED"}
+        kwargs = dict(properties)
+        if self.command == "SELECT":
+            kwargs["object_name"] = self.object_name
+        previous_mode = context.mode
+        try:
+            with context.temp_override(area=area, region=region):
+                if not op.poll():
+                    self.report({"WARNING"}, "Select a mesh and enter the appropriate mode first")
+                    return {"CANCELLED"}
+                # The legacy delete operator uses object.delete. Ensure only the
+                # active SubTool is targeted, never every selected object.
+                if self.command in {"DELETE", "SOLO"}:
+                    obj = _active_mesh(context)
+                    if context.mode != "OBJECT":
+                        bpy.ops.object.mode_set(mode="OBJECT")
+                    bpy.ops.object.select_all(action="DESELECT")
+                    obj.select_set(True)
+                if self.command == "SHOW_ALL" and area.spaces.active.local_view:
+                    bpy.ops.view3d.localview(frame_selected=False)
+                result = op(invocation, **kwargs)
+                # SubTool duplicate/reveal/solo exits Object mode in the older
+                # implementation. Restore Sculpt if still on a mesh.
+                if ("FINISHED" in result and self.command in {"DUPLICATE", "SOLO", "SHOW_ALL"}
+                        and previous_mode == "SCULPT" and _active_mesh(context)
+                        and context.mode == "OBJECT"):
+                    bpy.ops.object.mode_set(mode="SCULPT")
+            area.tag_redraw()
+            # The nested modal/file browser owns its events; this dispatcher
+            # has not installed a modal handler of its own.
+            return {"CANCELLED"} if "CANCELLED" in result else {"FINISHED"}
+        except (RuntimeError, TypeError, ValueError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def _dock_button(layout, command, text, icon="NONE", object_name=""):
+    op = layout.operator("formforge.sculpt_dock_action", text=text, icon=icon)
+    op.command = command
+    if object_name:
+        op.object_name = object_name
+    return op
+
+
+class FORGE_OT_sculpt_reference_image(bpy.types.Operator, ImportHelper):
+    bl_idname = "formforge.sculpt_reference_image"
+    bl_label = "Add Sculpt Reference Image"
+    bl_description = "Add an image plane as an editable reference, aligned to the current sculpt view"
+    bl_options = {"REGISTER", "UNDO"}
+    filter_glob: StringProperty(default="*.png;*.jpg;*.jpeg;*.webp;*.tif;*.tiff;*.exr;*.bmp", options={"HIDDEN"})
+
+    def execute(self, context):
+        area = _sculpt_view_area(context)
+        if not area:
+            return {"CANCELLED"}
+        try:
+            image = bpy.data.images.load(self.filepath, check_existing=True)
+            reference = bpy.data.objects.new("Reference · " + image.name, None)
+            reference.empty_display_type = "IMAGE"
+            reference.data = image
+            reference.empty_display_size = 4.0
+            reference.empty_image_depth = "BACK"
+            reference.use_empty_image_alpha = True
+            reference.color[3] = 0.5
+            obj = _active_mesh(context)
+            reference.location = obj.matrix_world.translation if obj else context.scene.cursor.location
+            reference.rotation_euler = area.spaces.active.region_3d.view_rotation.to_euler()
+            context.collection.objects.link(reference)
+            reference["formforge_sculpt_reference"] = True
+            context.scene.formforge_sculpt_reference = reference
+            area.spaces.active.overlay.show_extras = True
+            area.spaces.active.overlay.show_overlays = True
+            self.report({"INFO"}, "Reference added; adjust opacity and size in Display & Reference")
+            return {"FINISHED"}
+        except (RuntimeError, ValueError, OSError, AttributeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class FORGE_PT_sculpt_brush_deck(bpy.types.Panel):
+    """Original quick brush palette on the sculpt viewport's left sidebar."""
+    bl_label = "Brush Palette"
+    bl_idname = "FORGE_PT_sculpt_brush_deck"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = _SCULPT_PALETTE_CATEGORY
+    bl_order = -10
+
+    @classmethod
+    def poll(cls, context):
+        return _sculpt_studio_active(context) and context.area and context.area.type == "VIEW_3D"
+
+    def draw(self, context):
+        layout = self.layout
+        if context.mode != "SCULPT":
+            _dock_button(layout, "SCULPT", "Sculpt Selected", "SCULPTMODE_HLT")
+            _dock_button(layout, "SPHERE", "New Sculpt Sphere", "MESH_ICOSPHERE")
+            if context.mode == "PAINT_VERTEX":
+                _dock_button(layout, "SCULPT_MODE", "Return to Sculpt", "SCULPTMODE_HLT")
+            return
+        settings = context.tool_settings.sculpt
+        brush = settings.brush
+        if brush:
+            layout.label(text=brush.name, icon="BRUSH_DATA")
+            unified = getattr(settings, "unified_paint_settings", None)
+            for prop, flag, label in (("size", "use_unified_size", "Size"), ("strength", "use_unified_strength", "Strength")):
+                source = unified if unified and getattr(unified, flag, False) else brush
+                if hasattr(source, prop):
+                    layout.prop(source, prop, text=label, slider=True)
+            if hasattr(brush, "use_frontface"):
+                layout.prop(brush, "use_frontface", text="Front Faces Only")
+            if hasattr(brush, "falloff_shape"):
+                layout.prop(brush, "falloff_shape", text="Falloff Shape")
+        grid = layout.grid_flow(columns=2, even_columns=True, align=True)
+        for identifier, label, _ in sculpt.BRUSH_TOOLS:
+            active_name = sculpt.SCULPT_BRUSH_ASSETS.get(identifier)
+            op = grid.operator("formforge.sculpt_brush", text=label,
+                               depress=bool(brush and brush.name == active_name))
+            op.tool = identifier
+        layout.separator()
+        row = layout.row(align=True)
+        _dock_button(row, "MASK_INVERT", "Invert Mask")
+        _dock_button(row, "MASK_CLEAR", "Clear Mask")
+        layout.label(text="More brushes in the asset shelf", icon="ASSET_MANAGER")
+
+
+class _SculptDockPanel:
+    # Native Blender Tool Properties draws VIEW_3D/UI panels in category
+    # "Tool" (the same mechanism Blender uses for its active-tool panels).
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Tool"
+
+    @classmethod
+    def poll(cls, context):
+        return _sculpt_studio_active(context) and context.area is not None and context.area.type == "PROPERTIES"
+
+
+class FORGE_PT_sculpt_dock_subtools(_SculptDockPanel, bpy.types.Panel):
+    bl_label = "Sculpt Objects"
+    bl_idname = "FORGE_PT_sculpt_dock_subtools"
+    bl_order = -100
+
+    def draw(self, context):
+        layout = self.layout
+        obj = _active_mesh(context)
+        row = layout.row(align=True)
+        _dock_button(row, "SCULPT", "Sculpt", "SCULPTMODE_HLT")
+        _dock_button(row, "SPHERE", "New Mesh", "MESH_ICOSPHERE")
+        if obj:
+            layout.label(text=obj.name, icon="MESH_DATA")
+            layout.label(text=f"Base faces: {len(obj.data.polygons):,}")
+            row = layout.row(align=True)
+            _dock_button(row, "DUPLICATE", "Duplicate", "DUPLICATE")
+            _dock_button(row, "SOLO", "Solo", "HIDE_OFF")
+            row = layout.row(align=True)
+            _dock_button(row, "SHOW_ALL", "Reveal All")
+            _dock_button(row, "DELETE", "Delete Active", "TRASH")
+        # The native Outliner above the dock provides the full mesh list and
+        # selection. This compact active-object selector handles Sculpt mode.
+        meshes = [o for o in context.view_layer.objects if o.type == "MESH"]
+        if meshes:
+            box = layout.box()
+            for mesh in meshes[:12]:
+                _dock_button(box, "SELECT", mesh.name, "RADIOBUT_ON" if mesh == obj else "MESH_DATA", mesh.name)
+            if len(meshes) > 12:
+                box.label(text="Use Outliner for remaining meshes")
+        if context.mode == "PAINT_VERTEX":
+            _dock_button(layout, "SCULPT_MODE", "Return to Sculpt", "SCULPTMODE_HLT")
+            layout.prop(context.scene, "formforge_paint_resolution")
+            _dock_button(layout, "BAKE_PAINT", "Bake Paint to UV", "IMAGE_DATA")
+        elif obj:
+            _dock_button(layout, "PAINT", "Vertex Colour Paint", "TPAINT_HLT")
+
+
+class FORGE_PT_sculpt_dock_geometry(_SculptDockPanel, bpy.types.Panel):
+    bl_label = "Geometry & Multires"
+    bl_idname = "FORGE_PT_sculpt_dock_geometry"
+    bl_order = -99
+
+    def draw(self, context):
+        layout = self.layout
+        obj = _active_mesh(context)
+        if not obj:
+            layout.label(text="Select a mesh")
+            return
+        modifier = sculpt._multires_modifier(obj)
+        if modifier:
+            layout.label(text=f"Level {modifier.sculpt_levels} / {modifier.total_levels}", icon="MOD_MULTIRES")
+            row = layout.row(align=True)
+            _dock_button(row, "LOWER", "Lower")
+            _dock_button(row, "HIGHER", "Higher")
+            _dock_button(layout, "DIVIDE", "Divide Mesh", "MOD_SUBSURF")
+            _dock_button(layout, "DELETE_HIGHER", "Delete Higher Levels", "TRASH")
+        else:
+            _dock_button(layout, "MULTI_ADD", "Add Multires", "MOD_MULTIRES")
+        row = layout.row(align=True)
+        _dock_button(row, "LEVEL_OUT", "Export Level", "EXPORT")
+        _dock_button(row, "LEVEL_IN", "Reimport Level", "IMPORT")
+        layout.separator()
+        col = layout.column(align=True)
+        col.enabled = context.mode == "SCULPT"
+        col.prop(context.scene, "formforge_sculpt_voxel_size", text="Voxel Size")
+        _dock_button(col, "REMESH", "Voxel Remesh", "MOD_REMESH")
+        _dock_button(col, "DYNTOPO", "Dynamic Topology", "MOD_TRIANGULATE")
+
+
+class FORGE_PT_sculpt_dock_mask(_SculptDockPanel, bpy.types.Panel):
+    bl_label = "Symmetry, Mask & Face Sets"
+    bl_idname = "FORGE_PT_sculpt_dock_mask"
+    bl_order = -98
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        obj = _active_mesh(context)
+        if not obj:
+            layout.label(text="Select a mesh")
+            return
+        row = layout.row(align=True)
+        for axis in ("x", "y", "z"):
+            row.prop(obj.data, "use_mirror_" + axis, text=axis.upper(), toggle=True)
+        settings = context.tool_settings.sculpt
+        if hasattr(settings, "radial_symmetry"):
+            layout.prop(settings, "radial_symmetry", text="Radial")
+        col = layout.column()
+        col.enabled = context.mode == "SCULPT"
+        grid = col.grid_flow(columns=2, even_columns=True, align=True)
+        for label, key in (("Clear", "CLEAR"), ("Invert", "INVERT"), ("Fill", "FILL"), ("Soften", "SMOOTH"), ("Sharpen", "SHARPEN"), ("Grow", "GROW"), ("Shrink", "SHRINK")):
+            _dock_button(grid, "MASK_" + key, label)
+        row = col.row(align=True)
+        _dock_button(row, "HIDE", "Hide")
+        _dock_button(row, "REVEAL", "Reveal")
+        _dock_button(row, "ISOLATE", "Isolate")
+        col.label(text="Face Sets")
+        grid = col.grid_flow(columns=2, align=True)
+        for label, key in (("From Mask", "MASKED"), ("From Visible", "VISIBLE"), ("Loose Parts", "LOOSE"), ("Materials", "MATERIALS"), ("Show All", "SHOW_ALL")):
+            _dock_button(grid, "FACES_" + key, label)
+
+
+class FORGE_PT_sculpt_dock_display(_SculptDockPanel, bpy.types.Panel):
+    bl_label = "Display & Reference"
+    bl_idname = "FORGE_PT_sculpt_dock_display"
+    bl_order = -97
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        area = _sculpt_view_area(context)
+        if not area:
+            return
+        view = area.spaces.active
+        shading = view.shading
+        layout.prop(shading, "light", expand=True)
+        if shading.light != "FLAT":
+            layout.template_icon_view(shading, "studio_light", show_labels=True, scale=3.0)
+        if shading.light == "STUDIO":
+            layout.prop(shading, "use_world_space_lighting", text="World Lighting")
+            layout.prop(shading, "studiolight_rotate_z", text="Light Direction")
+        layout.prop(view.overlay, "show_stats", text="Mesh Statistics")
+        layout.prop(view.overlay, "show_overlays", text="Overlays")
+        layout.prop(view.region_3d, "view_perspective", text="View")
+        _dock_button(layout, "FRAME", "Frame Selected", "VIEWZOOM")
+        layout.separator()
+        _dock_button(layout, "REFERENCE", "Add Reference Image", "IMAGE_DATA")
+        layout.prop(context.scene, "formforge_sculpt_reference", text="Reference")
+        ref = context.scene.formforge_sculpt_reference
+        if ref and ref.type == "EMPTY" and ref.empty_display_type == "IMAGE":
+            layout.prop(ref, "empty_display_size", text="Size")
+            layout.prop(ref, "color", index=3, text="Opacity", slider=True)
+            layout.prop(ref, "hide_viewport", text="Hide Reference")
+
+
+class FORGE_PT_sculpt_dock_exchange(_SculptDockPanel, bpy.types.Panel):
+    bl_label = "SculptForge Exchange"
+    bl_idname = "FORGE_PT_sculpt_dock_exchange"
+    bl_order = -96
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        if not _registered_operator("sculptforge.send") or not _registered_operator("sculptforge.receive"):
+            layout.label(text="Optional bridge is not enabled", icon="INFO")
+            layout.operator("wm.url_open", text="SculptForge releases", icon="URL").url = SCULPTFORGE_RELEASES
+            return
+        _dock_button(layout, "SEND", "Send to SculptForge", "EXPORT")
+        _dock_button(layout, "RECEIVE", "Receive from SculptForge", "IMPORT")
+        prefs = _bridge_preferences(context)
+        if prefs:
+            layout.prop(prefs, "sculptforge_path", text="Desktop executable")
+            layout.prop(prefs, "auto_receive")
+            layout.prop(prefs, "carry_uv_seams")
+            if prefs.classic_keys:
+                layout.prop(prefs, "classic_keys", text="Bridge classic keys")

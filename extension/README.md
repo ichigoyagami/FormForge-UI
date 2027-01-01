@@ -1,4 +1,4 @@
-# FormForge UI v0.96.0 (preview)
+# FormForge UI v0.97.0 (preview)
 
 FormForge UI is a Blender extension maintained by Rifat / FormForge Studio contributors. It integrates the upstream Maya workflow, native Blender, a dedicated sculpting profile with selected ZBrush-style features and SculptForge exchange, and an AC9 garment profile, alongside FormForge modelling and retopology and Maya Scene IO. This is the recovered FormForge 0.94.1 code updated to incorporate the open-source Maya Workflow Kit v0.35.1 by 5hyuns (ohnsk) and contributors.
 
@@ -14,7 +14,15 @@ FormForge's own modelling work has focused on refining Quad Draw and Multi-Cut, 
 
 ### ZBrush — sculpting and mesh exchange features
 
-The ZBrush profile is not a recreation of the ZBrush interface. It brings selected useful sculpting workflows into Blender using Blender's native tools and FormForge's own operators.
+The ZBrush profile opens a dedicated **FormForge Sculpt** workspace. It is an original layout using Blender's public API and native sculpting engine, not a reproduction of the proprietary ZBrush UI or an embedding of the SculptForge engine.
+
+- **Left:** a Sculpt Brushes sidebar with 18 working native Essentials brush shortcuts and radius, strength, front-face and falloff controls. The regular native brush asset shelf is accessible along the bottom.
+- **Centre:** a large sculpting viewport, warm clay MatCap, uncluttered grid/axis settings, mesh statistics and native sculpt tool header.
+- **Right:** Blender's Outliner and the Tool Properties dock with Sculpt Objects, Geometry & Multires, Symmetry/Mask/Face Sets, Display & Reference, and optional SculptForge Exchange.
+- **Reference:** import a user-supplied image as a view-aligned Blender Image Empty, with opacity and size controls. It remains an editable scene object.
+- **Workflow:** choose ZBrush in the shared profile selector. The workspace appends once and is reused, retaining layout customizations. Selecting another profile restores a native workspace, exits Sculpt/Vertex Paint mode, and activates the chosen workflow. No global theme or other workspace is overwritten; selecting a mesh or explicitly creating a new sphere is the artist's choice.
+
+The dock uses Blender's native Tool Properties panel mechanism; if it is hidden, click the Tool tab (wrench/tool icon) in the Properties editor. If the left palette is not selected, press N and choose **Sculpt Brushes**. Existing FormForge N-panel tools remain accessible.
 
 | Feature | What FormForge provides |
 | --- | --- |
@@ -30,7 +38,7 @@ The ZBrush profile is not a recreation of the ZBrush interface. It brings select
 
 #### How to exchange a subdivision level
 
-1. Select **ZBrush** from the profile selector and open **N > FormForge > FormForge Sculpt**. Select a mesh and enter Sculpt mode.
+1. Select **ZBrush** from the profile selector. Select a mesh and enter Sculpt mode. Use **Tool Properties > Geometry & Multires** in the dedicated workspace (the existing N > FormForge > FormForge Sculpt panel remains available).
 2. Under **Multiresolution**, add Multires and use **Subdivide** to divide the mesh. Use **Down** and **Up** to choose a sculpt level.
 3. Use **Export Level** to save the desired level as a Wavefront OBJ. FormForge produces a companion `.obj.ffsub.json` record containing the original level and topology information. Keep both files together.
 4. Edit the exported mesh in a compatible external 3D application. Preserve its original vertex count, vertex order and topology; do not remesh, weld, divide or decimate the transfer mesh.
@@ -58,17 +66,26 @@ Use Blender **5.2 LTS or 5.3** (the latest upstream engine's supported versions)
 
 1. Back up your Blender preferences and existing FormForge installation. If upgrading, export any existing kit settings/shelves first.
 2. In Blender, open Edit > Preferences > Get Extensions, then use the top-right menu > Install from Disk.
-3. Select `FormForge-UI-v0.96.0.zip`. The same extension ID is retained for updating.
-4. Enable FormForge Studio - Multi-DCC Workflow in Preferences > Add-ons.
+3. Select `FormForge-UI-v0.97.0.zip`. The same extension ID is retained for updating.
+4. Enable FormForge Studio - Multi-DCC Workflow in Preferences > Add-ons. If upgrading from v0.96.0, install only the new FormForge ZIP; keep existing AC9 and SculptForge Bridge installations enabled.
 5. Restart Blender after updating the old build. Use the profile selector at the left of the 3D View header; it also remains accessible using N > FormForge > Interface Profiles, Ctrl+Alt+Shift+F, or F3 > Choose FormForge Interface.
-6. Choose Maya to load the kit workspace. If it does not open, use Open Maya Kit Workspace in Interface Profiles and check the Developer Log. Switching workspaces from a maximized viewport restores the normal screen first.
+6. Choose ZBrush to open the new Sculpt workspace, or choose Maya to load the kit workspace. If it does not open, use Open Maya Kit Workspace in Interface Profiles and check the Developer Log. Switching workspaces from a maximized viewport restores the normal screen first.
 
 7. For the garment profile, install the official AC9 Cloth Sim v0.8.0 package from disk and enable it. Select Marvelous Designer in the FormForge dropdown. If the package is missing, the profile displays setup instructions.
-8. For SculptForge exchange, install the separate `sculptforge_bridge-1.3.1.zip` extension and enable it; install the SculptForge desktop application separately. Select ZBrush and open N > FormForge > SculptForge Exchange.
+8. For SculptForge exchange, install the separate `sculptforge_bridge-1.3.1.zip` extension and enable it; install the SculptForge desktop application separately. Select ZBrush and open **SculptForge Exchange** in the right Tool Properties dock or N > FormForge.
 
 Do not enable the separate standalone Maya Workflow Kit simultaneously: both use the same `allset.*` operator namespace.
 
-## What changed in 0.96.0
+## What changed in 0.97.0
+
+- Added the independent FormForge Sculpt workspace, its real Blender workspace template, left brush palette, right native Tool Properties dock and bottom native brush asset shelf.
+- Native Blender 5.3 Essentials brush activation now resolves all 18 palette entries; temporary Mask/Smooth changes restore the selected brush asset.
+- Added viewport-aligned image reference import and display controls.
+- Corrected mask, face-set and visibility operator arguments for Blender 5.x; viewport-only sculpt editing is guarded in background mode because Blender 5.3's native mask flood-fill can crash without a graphical viewport.
+- The 0.96.0 Maya and AC9 integrations and optional SculptForge Bridge remain separate and unchanged. Existing sculpting, Multires-transfer and PolyPaint tools remain available.
+- The original ZBrush-style workflow, not an exact copy of proprietary UI, uses Blender's native sculpting engine. SculptForge's separate desktop app is still optional for exchange.
+
+## Previous 0.96.0 changes
 
 - Enabled the Marvelous Designer profile across the viewport, top bar, F3 and sidebar selectors.
 - Added AC9 workspace activation with independent dependency detection, reuse and a return path to native Blender workspaces.
@@ -97,7 +114,7 @@ For upstream changes see [the v0.35.1 release](https://github.com/5hyuns/maya-wo
 
 ## Verification status
 
-Preview build. In Blender 5.3.0 Linux background mode, all four profile IDs, engine/keymap isolation, the real AC9 and SculptForge Bridge operator registrations, AC9's actual workspace append and reuse, co-registration through repeated Maya engine changes, and clean disable passed. GPU draping, GUI workspace activation and an actual desktop SculptForge round trip have not been tested. Earlier Blender 5.3.0 tests passed extension-core registration, multiple Maya-engine enable/disable cycles, persistence of the viewport selector and profile panel, and clean disable. The actual bundled General Maya workspace was appended and marked successfully in a separate background test. Blender 5.3 requires the graphical event loop to activate the appended workspace; interactive UI switching, full-screen behavior and retopology have not been tested in a GUI here. Test a copied scene before production use. ZIP, compilation, manifest and preserved-source checks also pass.
+Preview build. For v0.97.0, Blender 5.3.0 Linux background tests passed workspace append and reuse (scene/object counts unchanged), all 18 genuine Essentials brush activations, Mask/Smooth brush restoration, right-dock operator dispatch, Multires add/divide/up/down, reference-image import, visibility/poll isolation and clean disable. GUI panel placement, interactive sculpt strokes, masking, face-set edits, tablet input and actual graphical workspace activation still need a desktop test. The native mask flood-fill crashed in an unmodified Blender 5.3 factory-startup background test; the add-on now prevents running those interactive edits headlessly. Earlier tests: in Blender 5.3.0 Linux background mode, all four profile IDs, engine/keymap isolation, the real AC9 and SculptForge Bridge operator registrations, AC9's actual workspace append and reuse, co-registration through repeated Maya engine changes, and clean disable passed. GPU draping, GUI workspace activation and an actual desktop SculptForge round trip have not been tested. Earlier Blender 5.3.0 tests passed extension-core registration, multiple Maya-engine enable/disable cycles, persistence of the viewport selector and profile panel, and clean disable. The actual bundled General Maya workspace was appended and marked successfully in a separate background test. Blender 5.3 requires the graphical event loop to activate the appended workspace; interactive UI switching, full-screen behavior and retopology have not been tested in a GUI here. Test a copied scene before production use. ZIP, compilation, manifest and preserved-source checks also pass.
 
 Native Maya ASCII import/export uses the existing scene I/O implementation; Maya Binary conversion requires local Maya/mayapy. Neither conversion nor interactive sculpting has been newly runtime-tested.
 

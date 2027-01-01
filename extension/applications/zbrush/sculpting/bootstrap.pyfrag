@@ -81,6 +81,47 @@ BRUSH_TOOLS = (
     ("builtin_brush.Cloth", "Cloth", "Cloth-like surface deformation"),
 )
 
+# Blender 5.x sculpt brushes are Essentials assets, not independent
+# builtin_brush.<name> tools. Keep legacy IDs as the stable public operator
+# API and map them to the actual bundled assets.
+SCULPT_BRUSH_ASSETS = {
+    "builtin_brush.Draw": "Draw",
+    "builtin_brush.Move": "Grab",
+    "builtin_brush.Smooth": "Smooth",
+    "builtin_brush.Clay": "Clay",
+    "builtin_brush.Clay Strips": "Clay Strips",
+    "builtin_brush.Crease": "Crease Sharp",
+    "builtin_brush.Inflate": "Inflate/Deflate",
+    "builtin_brush.Pinch": "Pinch/Magnify",
+    "builtin_brush.Flatten": "Flatten/Contrast",
+    "builtin_brush.Scrape": "Scrape/Fill",
+    "builtin_brush.Fill": "Fill/Deepen",
+    "builtin_brush.Grab": "Grab",
+    "builtin_brush.Snake Hook": "Snake Hook",
+    "builtin_brush.Elastic Deform": "Elastic Grab",
+    "builtin_brush.Layer": "Layer",
+    "builtin_brush.Mask": "Mask",
+    "builtin_brush.Draw Sharp": "Draw Sharp",
+    "builtin_brush.Cloth": "Grab Cloth",
+}
+
+
+def _activate_essentials_brush(context, name):
+    relative = "brushes/essentials_brushes-mesh_sculpt.blend/Brush/" + name
+    area = context.area if context.area and context.area.type == "VIEW_3D" else next(
+        (a for a in context.screen.areas if a.type == "VIEW_3D"), None)
+    if not area:
+        return False
+    region = next((r for r in area.regions if r.type == "WINDOW"), None)
+    if not region:
+        return False
+    try:
+        with context.temp_override(area=area, region=region):
+            return "FINISHED" in bpy.ops.brush.asset_activate(
+                asset_library_type="ESSENTIALS", relative_asset_identifier=relative)
+    except (RuntimeError, AttributeError, TypeError):
+        return False
+
 
 def _active_mesh(context):
     obj = context.active_object

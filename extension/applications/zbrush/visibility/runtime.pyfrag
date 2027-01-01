@@ -311,29 +311,46 @@ def _configure_mask_direction(context, modifier_held):
 
 
 def _activate_native_sculpt_brush(kind, context=None, modifier_held=False):
-    """Activate the same Essentials brush asset used by Blender's toolbar."""
+    """Activate an Essentials brush using Blender 5.x's asset system."""
     context = context or bpy.context
-    if kind not in _ZBRUSH_NATIVE_BRUSH_ASSETS:
-        return ""
-    if not _set_sculpt_tool("builtin_brush.Paint", context):
-        return ""
-    for relative_id in _ZBRUSH_NATIVE_BRUSH_ASSETS[kind]:
-        try:
-            result = bpy.ops.brush.asset_activate(
-                asset_library_type="ESSENTIALS",
-                relative_asset_identifier=relative_id,
-            )
-            if "FINISHED" in result:
-                # Blender applies Ctrl as brush inversion. FormForge's Ctrl
-                # gesture means "lay down mask", so make the held-modifier
-                # Mask subtractive before Blender performs that inversion.
-                # Direct toolbar selection remains normally additive.
-                if kind == "MASK":
-                    _configure_mask_direction(context, modifier_held)
-                return relative_id
-        except (AttributeError, RuntimeError, TypeError):
-            continue
+    for relative_id in _ZBRUSH_NATIVE_BRUSH_ASSETS.get(kind, ()):
+        if _activate_essentials_brush(context, relative_id.rsplit("/", 1)[-1]):
+            if kind == "MASK":
+                _configure_mask_direction(context, modifier_held)
+            return relative_id
     return ""
+
+
+def _capture_sculpt_asset(context):
+    """Copy the weak asset reference before the active brush is replaced."""
+    settings = getattr(context.tool_settings, "sculpt", None)
+    ref = getattr(settings, "brush_asset_reference", None) if settings else None
+    if ref is None or not ref.relative_asset_identifier:
+        return None
+    return (ref.asset_library_type, ref.asset_library_identifier, ref.relative_asset_identifier)
+
+
+def _restore_sculpt_selection(tool, asset, context=None):
+    context = context or bpy.context
+    if context.mode != "SCULPT":
+        return False
+    # The native brush tool is shared by all assets, so restoring just its
+    # tool ID would leave Smooth or Mask selected after releasing a modifier.
+    if asset and (tool == "builtin.brush" or tool.startswith("builtin_brush.")):
+        area = context.area if context.area and context.area.type == "VIEW_3D" else next(
+            (a for a in context.screen.areas if a.type == "VIEW_3D"), None)
+        region = next((r for r in area.regions if r.type == "WINDOW"), None) if area else None
+        if region:
+            try:
+                with context.temp_override(area=area, region=region):
+                    result = bpy.ops.brush.asset_activate(
+                        asset_library_type=asset[0], asset_library_identifier=asset[1],
+                        relative_asset_identifier=asset[2])
+                    if "FINISHED" in result:
+                        return True
+            except (RuntimeError, AttributeError, TypeError):
+                pass
+    return bool(tool and _set_sculpt_tool(tool, context))
 
 
 _ZBRUSH_NATIVE_TOOL_CANDIDATES = {
@@ -400,6 +417,7 @@ class FORGE_OT_zbrush_modifier_mode(bpy.types.Operator):
     bl_options = {"INTERNAL"}
 
     _previous_tool = ""
+    _previous_asset = None
     _selection_active = False
     _area = None
 
@@ -427,6 +445,7 @@ class FORGE_OT_zbrush_modifier_mode(bpy.types.Operator):
         if not self.poll(context):
             return {"PASS_THROUGH"}
         self._previous_tool = _active_sculpt_tool_id(context)
+        self._previous_asset = _capture_sculpt_asset(context)
         self._area = context.area
         if event.shift:
             changed = self._activate_selection(context)
@@ -443,15 +462,15 @@ class FORGE_OT_zbrush_modifier_mode(bpy.types.Operator):
     def modal(self, context, event):
         if not self.poll(context):
             if self._previous_tool and context.mode == "SCULPT":
-                _set_sculpt_tool(self._previous_tool)
+                _restore_sculpt_selection(self._previous_tool, self._previous_asset)
             return {"CANCELLED"}
         if event.type in {"ESC", "WINDOW_DEACTIVATE"}:
             if self._previous_tool:
-                _set_sculpt_tool(self._previous_tool)
+                _restore_sculpt_selection(self._previous_tool, self._previous_asset)
             return {"CANCELLED"}
         if event.type in {"LEFT_CTRL", "RIGHT_CTRL"} and event.value == "RELEASE":
             if self._previous_tool:
-                _set_sculpt_tool(self._previous_tool)
+                _restore_sculpt_selection(self._previous_tool, self._previous_asset)
             if self._area:
                 self._area.tag_redraw()
             return {"FINISHED"}
@@ -469,7 +488,7 @@ class FORGE_OT_zbrush_modifier_mode(bpy.types.Operator):
 
     def cancel(self, _context):
         if self._previous_tool:
-            _set_sculpt_tool(self._previous_tool)
+            _restore_sculpt_selection(self._previous_tool, self._previous_asset)
 
 
 class FORGE_OT_zbrush_modifier_listener(bpy.types.Operator):
@@ -480,6 +499,7 @@ class FORGE_OT_zbrush_modifier_listener(bpy.types.Operator):
     bl_options = {"INTERNAL"}
 
     _previous_tool = ""
+    _previous_asset = None
     _active_mode = ""
     _area = None
     _direction_brush = None
@@ -499,10 +519,11 @@ class FORGE_OT_zbrush_modifier_listener(bpy.types.Operator):
     def _restore_tool(self):
         self._restore_direction()
         if self._active_mode and self._previous_tool:
-            _set_sculpt_tool(self._previous_tool, bpy.context)
+            _restore_sculpt_selection(self._previous_tool, self._previous_asset, bpy.context)
         _set_zbrush_interaction_state(bpy.context, "BRUSH")
         self._active_mode = ""
         self._previous_tool = ""
+        self._previous_asset = None
 
     def _restore_direction(self):
         if self._direction_brush is not None and self._previous_direction:
@@ -544,6 +565,7 @@ class FORGE_OT_zbrush_modifier_listener(bpy.types.Operator):
             return
         if not self._active_mode:
             self._previous_tool = _active_sculpt_tool_id(context)
+            self._previous_asset = _capture_sculpt_asset(context)
         tool_id = _set_native_zbrush_tool(
             mode, context, modifier_held=(mode == "MASK")
         )
@@ -732,14 +754,16 @@ class FORGE_OT_zbrush_visibility(bpy.types.Operator):
         )
 
     def execute(self, _context):
-        mode = {
-            "HIDE_ACTIVE": "HIDE_ACTIVE",
-            "SHOW_ACTIVE": "SHOW_ACTIVE",
-            "INVERT": "INVERT",
-            "SHOW_ALL": "SHOW_ALL",
-        }[self.action]
+        if bpy.app.background:
+            self.report({"WARNING"}, "Sculpt visibility editing requires an interactive sculpt viewport")
+            return {"CANCELLED"}
         try:
-            bpy.ops.sculpt.face_set_change_visibility(mode=mode)
+            if self.action == "SHOW_ALL":
+                bpy.ops.paint.hide_show_all(action="SHOW")
+            elif self.action == "INVERT":
+                bpy.ops.paint.visibility_invert()
+            else:
+                bpy.ops.sculpt.face_set_change_visibility(mode=self.action)
         except (RuntimeError, TypeError) as exc:
             self.report({"ERROR"}, f"Visibility action unavailable: {exc}")
             return {"CANCELLED"}

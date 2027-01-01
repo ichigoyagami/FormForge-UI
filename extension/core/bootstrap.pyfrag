@@ -35,7 +35,7 @@ from . import maya_scene_io
 bl_info = {
     "name": "FormForge Studio - Multi-DCC Workflow",
     "author": "FormForge Studio contributors; Maya Workflow Kit by 5hyuns (ohnsk) and contributors",
-    "version": (0, 96, 0),
+    "version": (0, 97, 0),
     "blender": (5, 2, 0),
     "location": "3D Viewport > FormForge",
     "description": "Maya Workflow Kit, sculpting exchange and AC9 garment workflow",
@@ -198,10 +198,11 @@ class FORGE_OT_reset_layout(bpy.types.Operator):
 
     def execute(self, context):
         context.scene.formforge_maya_panel_side = "RIGHT"
-        context.scene.formforge_zbrush_panel_side = "RIGHT"
-        _set_view3d_panel_side(context, "RIGHT", show=True)
+        context.scene.formforge_zbrush_panel_side = "LEFT"
+        side = _layout_side(context.scene, _ui_profile(context))
+        _set_view3d_panel_side(context, side, show=True)
         log_event("INFO", "FormForge layout reset", side="RIGHT")
-        self.report({"INFO"}, "FormForge layout restored to the right")
+        self.report({"INFO"}, "FormForge panel layout restored")
         return {"FINISHED"}
 
 

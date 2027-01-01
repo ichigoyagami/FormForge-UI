@@ -25,6 +25,7 @@ _DRAWERS = (
     "applications/maya/modeling/quad_draw/runtime.pyfrag",
     "core/diagnostics.pyfrag",
     "core/companions.pyfrag",
+    "applications/zbrush/ui/workspace.pyfrag",
     "applications/maya/ui/interface.pyfrag",
     "core/lifecycle.pyfrag",
 )

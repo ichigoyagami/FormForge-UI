@@ -19,10 +19,7 @@ class FORGE_OT_sculpt_enter(bpy.types.Operator):
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
         bpy.ops.object.mode_set(mode="SCULPT")
-        try:
-            bpy.ops.wm.tool_set_by_id(name="builtin_brush.Draw")
-        except RuntimeError:
-            pass
+        _activate_essentials_brush(context, "Draw")
         self.report({"INFO"}, "FormForge Sculpt ready")
         return {"FINISHED"}
 
@@ -40,13 +37,18 @@ class FORGE_OT_sculpt_brush(bpy.types.Operator):
     def poll(cls, context):
         return context.mode == "SCULPT" and _active_mesh(context)
 
-    def execute(self, _context):
+    def execute(self, context):
+        asset = SCULPT_BRUSH_ASSETS.get(self.tool)
+        if asset and _activate_essentials_brush(context, asset):
+            return {"FINISHED"}
+        # Fallback for builds with the old independent brush tools.
         try:
-            bpy.ops.wm.tool_set_by_id(name=self.tool)
-        except RuntimeError as exc:
-            self.report({"ERROR"}, f"Brush is unavailable in this Blender build: {exc}")
-            return {"CANCELLED"}
-        return {"FINISHED"}
+            if "FINISHED" in bpy.ops.wm.tool_set_by_id(name=self.tool):
+                return {"FINISHED"}
+        except RuntimeError:
+            pass
+        self.report({"ERROR"}, "Brush is unavailable in this Blender build")
+        return {"CANCELLED"}
 
 
 class FORGE_OT_sculpt_mask(bpy.types.Operator):
@@ -69,9 +71,16 @@ class FORGE_OT_sculpt_mask(bpy.types.Operator):
         return context.mode == "SCULPT" and _active_mesh(context)
 
     def execute(self, _context):
+        # Native Blender 5.3 paint.mask_flood_fill crashes in a background
+        # process even with a factory cube. Sculpt actions require a viewport.
+        if bpy.app.background:
+            self.report({"WARNING"}, "Mask editing requires an interactive sculpt viewport")
+            return {"CANCELLED"}
         try:
-            if self.action in {"CLEAR", "INVERT", "FILL"}:
-                bpy.ops.paint.mask_flood_fill(mode=self.action)
+            if self.action == "INVERT":
+                bpy.ops.paint.mask_flood_fill(mode="INVERT")
+            elif self.action in {"CLEAR", "FILL"}:
+                bpy.ops.paint.mask_flood_fill(mode="VALUE", value=0.0 if self.action == "CLEAR" else 1.0)
             else:
                 filter_type = {
                     "SMOOTH": "SMOOTH",
@@ -104,18 +113,17 @@ class FORGE_OT_sculpt_face_set(bpy.types.Operator):
         return context.mode == "SCULPT" and _active_mesh(context)
 
     def execute(self, _context):
+        if bpy.app.background:
+            self.report({"WARNING"}, "Face set editing requires an interactive sculpt viewport")
+            return {"CANCELLED"}
         try:
             if self.action == "SHOW_ALL":
-                bpy.ops.sculpt.face_set_change_visibility(mode="SHOW_ALL")
+                bpy.ops.paint.hide_show_all(action="SHOW")
+            elif self.action in {"MASKED", "VISIBLE"}:
+                bpy.ops.sculpt.face_sets_create(mode=self.action)
             else:
-                mode = {
-                    "MASKED": "MASKED",
-                    "VISIBLE": "VISIBLE",
-                    "LOOSE": "LOOSE_PARTS",
-                    "MATERIALS": "MATERIALS",
-                }[self.action]
-                bpy.ops.sculpt.face_sets_init(mode=mode)
-        except RuntimeError as exc:
+                bpy.ops.sculpt.face_sets_init(mode={"LOOSE": "LOOSE_PARTS", "MATERIALS": "MATERIALS"}[self.action])
+        except (RuntimeError, TypeError) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         return {"FINISHED"}
